@@ -77,6 +77,41 @@ int main(void) {
                     self.assertNotIn('(NEEDED)', dynamic.stdout)
 
 
+    def test_ffmpeg_configuration_selects_target_tools_and_library_paths(self):
+        for arch, prefix, stage in (('x86_64', 'x86_64-elf', 'library'),
+                                    ('aarch64', 'aarch64-linux-gnu', 'out-aarch64/library')):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                source = directory / 'source'
+                source.mkdir()
+                configure = source / 'configure'
+                configure.write_text("#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\nPath('arguments.json').write_text(json.dumps(sys.argv[1:]))\n")
+                configure.chmod(0o755)
+                sdk = directory / 'sdk'
+                library = sdk / (arch + '-elf') / 'lib'
+                library.mkdir(parents=True)
+                for name in ('crt0.o', 'libneutrino.a', 'libc.a', 'libm.a'):
+                    (library / name).write_bytes(b'sdk fingerprint fixture')
+                bearssl = directory / 'bearssl'
+                zlib = directory / 'zlib'
+                bearssl.mkdir()
+                zlib.mkdir()
+                env = os.environ.copy()
+                for key in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
+                    env.pop(key, None)
+                env.update(ARCH=arch, NEUTRINO_TARGET=arch + '-elf', NEUTRINO_SYSROOT=str(sdk),
+                           BEARSSL_ROOT=str(bearssl), ZLIB_ROOT=str(zlib))
+                env.pop('BEARSSL_LIBRARY_DIR', None)
+                build = directory / 'build'
+                subprocess.run(['bash', str(PORT / 'configure-ffmpeg.sh'), str(source), str(build)],
+                               env=env, check=True, capture_output=True, text=True)
+                arguments = json.loads((build / 'arguments.json').read_text())
+                self.assertIn('--arch=' + arch, arguments)
+                self.assertIn('--ar=' + prefix + '-ar', arguments)
+                flags = next(arg for arg in arguments if arg.startswith('--extra-ldflags='))
+                self.assertIn('-L' + str(bearssl / stage), flags)
+                self.assertTrue((build / '.neutrino-toolchain').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

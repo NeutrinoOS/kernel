@@ -79,8 +79,10 @@ FFMPEG_SIBLING_SOURCE_DIR := $(abspath ../../neutrino-packages/ffmpeg/src)
 FFMPEG_SOURCE_DIR ?= $(if $(wildcard $(FFMPEG_SIBLING_SOURCE_DIR)/configure),$(FFMPEG_SIBLING_SOURCE_DIR),$(DEPS_DIR)/ffmpeg)
 FFMPEG_BUILD_DIR ?= $(OBJ_DIR)/ffmpeg-minimal
 FFMPEG_THREAD_MODE ?= pthread
+FFMPEG_ZLIB_DIR ?= $(abspath ../../neutrino-packages/zlib)
+FFMPEG_ZLIB_ROOT ?= $(FFMPEG_ZLIB_DIR)/$(if $(filter x86_64,$(ARCH)),out,out-$(ARCH))
 
-.PHONY: all clean newlib-crt newlib-sdk ffmpeg-configure ffmpeg-minimal
+.PHONY: all clean newlib-crt newlib-sdk ffmpeg-zlib ffmpeg-configure ffmpeg-minimal
 
 all: newlib-sdk
 
@@ -172,11 +174,15 @@ $(NEWLIB_PORT_OBJ_DIR):
 newlib-crt: $(NEWLIB_CRT0) $(NEWLIB_LIBNEUTRINO) $(NEWLIB_PLATFORM_HEADERS) $(NEWLIB_LIBC) $(NEWLIB_LIBM)
 newlib-sdk: newlib-crt
 
-ffmpeg-configure: newlib-sdk
-	bash $(NEWLIB_PORT_DIR)/configure-ffmpeg.sh $(FFMPEG_SOURCE_DIR) $(FFMPEG_BUILD_DIR) $(FFMPEG_THREAD_MODE)
+ffmpeg-zlib: newlib-sdk
+	$(MAKE) -C $(FFMPEG_ZLIB_DIR) ARCH=$(ARCH)
+
+ffmpeg-configure: newlib-sdk ffmpeg-zlib
+	ARCH=$(ARCH) NEUTRINO_TARGET=$(NEWLIB_TARGET) NEUTRINO_SYSROOT=$(abspath $(NEWLIB_SYSROOT)) ZLIB_ROOT=$(FFMPEG_ZLIB_ROOT) bash $(NEWLIB_PORT_DIR)/configure-ffmpeg.sh \
+		$(FFMPEG_SOURCE_DIR) $(FFMPEG_BUILD_DIR) $(FFMPEG_THREAD_MODE)
 
 ffmpeg-minimal: ffmpeg-configure
-	$(MAKE) -C $(FFMPEG_BUILD_DIR) -j$(NEWLIB_JOBS) ffmpeg
+	$(MAKE) -C $(FFMPEG_BUILD_DIR) ARCH=$(if $(filter x86_64,$(ARCH)),x86,$(ARCH)) -j$(NEWLIB_JOBS) ffmpeg
 
 clean:
 	rm -rf $(OBJ_DIR)

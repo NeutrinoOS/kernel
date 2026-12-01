@@ -3,8 +3,8 @@
 This directory is the tracked Neutrino platform layer for Newlib. The upstream
 checkout remains unmodified under `userspace/deps/newlib-cygwin`.
 
-Run `make -C userspace newlib-sdk` to configure and build a static, single-
-threaded Newlib plus the Neutrino startup and syscall objects. The resulting
+Run `make -C userspace newlib-sdk` to configure and build a static, multithreaded
+Newlib plus the Neutrino startup and syscall objects. The resulting
 sysroot contains `crt0.o`, `libneutrino.a`, `libc.a`, `libm.a`, and the
 Neutrino platform headers under
 `userspace/build/newlib-pie-sysroot`. Platform headers are kept in a separate
@@ -102,6 +102,36 @@ make -C userspace ffmpeg-minimal
 ```
 
 This configures a static CLI with the file protocol, Matroska/WebM demuxing,
-VP8/VP9 decoding, and raw/null output. Set `FFMPEG_THREAD_MODE=threadless` for
+VP8/VP9 and PNG/JPEG/GIF/WebP decoding, and raw/null output. The target also
+builds the sibling Neutrino zlib package required by PNG. Set
+`FFMPEG_THREAD_MODE=threadless` for
 the first single-thread bring-up; the default uses pthread frame workers. The
 result is `userspace/build/ffmpeg-minimal/ffmpeg`.
+
+## AArch64
+
+Build with `make -C userspace ARCH=aarch64 newlib-sdk`. This uses the
+`aarch64-linux-gnu-` compiler/binutils in freestanding mode to build the
+`aarch64-elf` Newlib target. The independent sysroot is
+`userspace/build-aarch64/newlib-pie-sysroot`; it does not replace the x86 SDK.
+
+`ARCH=aarch64 userspace/newlib-port/neutrino-cc program.c -o program.elf`
+selects that SDK and native SVC startup. Packages using `package.mk` or
+`mixed-package.mk` can build with `ARCH=aarch64` and default to separate
+`build-aarch64` and `out-aarch64` directories. Native PIE relocations and 4 KiB
+ELF segment alignment are supported by the production loader. The x86 signal
+context compatibility definitions have not been ported into a native AArch64
+signal ABI; that remains outside the validated ARM userspace surface.
+
+
+Cross builds can select ARM64 with `ARCH=aarch64`; its default compiler is
+`aarch64-linux-gnu-gcc` and its SDK is `userspace/build-aarch64/newlib-pie-sysroot`.
+The compiler driver removes Linux OS predefines and defines `__NEUTRINO__` so
+third-party sources select Neutrino/Newlib interfaces. It also searches the
+SDK library directory before the cross compiler's default library paths.
+
+`write-cc-launcher.py` writes a compiler launcher with explicit architecture,
+sysroot, target and compiler settings for CMake/configure projects. This lets
+a later upstream build retain the same target without relying on the caller's
+environment. Run `python3 tests/test_newlib_toolchain.py` from the repository
+root to check OS macros and persisted target selection.
