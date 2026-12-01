@@ -1,7 +1,35 @@
 # === Build configuration ===
 SHELL      := /bin/bash
-.DEFAULT_GOAL := all
-ARCH ?= x86_64
+.DEFAULT_GOAL := help
+ifeq ($(origin TARGET),undefined)
+TARGET := $(if $(strip $(ARCH)),$(ARCH),x86_64)
+endif
+SELECTED_TARGET := $(if $(filter arm64,$(TARGET)),aarch64,$(TARGET))
+ARCH ?= $(SELECTED_TARGET)
+ifneq ($(ARCH),$(SELECTED_TARGET))
+$(error TARGET=$(TARGET) conflicts with ARCH=$(ARCH); select one architecture)
+endif
+
+# Public package selector, with the original spelling retained for scripts.
+ifneq ($(origin PACKAGES),undefined)
+ifneq ($(origin LIVE_PACKAGES),undefined)
+ifneq ($(strip $(PACKAGES)),$(strip $(LIVE_PACKAGES)))
+$(error PACKAGES conflicts with LIVE_PACKAGES; use one package selector)
+endif
+endif
+LIVE_PACKAGES := $(PACKAGES)
+export NEUTRINO_LIVE_PACKAGES := $(PACKAGES)
+else ifneq ($(origin LIVE_PACKAGES),undefined)
+export NEUTRINO_LIVE_PACKAGES := $(LIVE_PACKAGES)
+endif
+# ARM live display mode is selected in the generated boot configuration.
+ifneq ($(origin RESOLUTION),undefined)
+ifeq ($(ARCH),aarch64)
+export AARCH64_RESOLUTION := $(RESOLUTION)
+else
+$(error RESOLUTION currently applies to TARGET=arm64 / aarch64)
+endif
+endif
 ARCH_CONFIG := src/arch/$(ARCH)/arch.mk
 ifeq ($(wildcard $(ARCH_CONFIG)),)
 $(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
@@ -595,3 +623,44 @@ $(BUILTIN_DRIVER_MARKER):
 	@mkdir -p $(dir $@)
 	@rm -f $(OTHER_BUILTIN_DRIVER_MARKERS)
 	@touch $@
+
+# Common entry points. GNU Make options are expressed as NAME=value.
+.PHONY: help live packages list-packages show-config
+help:
+	@echo 'Neutrino build commands'
+	@echo '  make live     TARGET=x86_64 PACKAGES="base-system coreutils"'
+	@echo '  make run-live TARGET=arm64  PACKAGES="coreutils system-tools"'
+	@echo '  make run-live TARGET=arm64 RESOLUTION=1024x768 PACKAGES="coreutils"'
+	@echo '  make packages TARGET=arm64 PACKAGES="coreutils"'
+	@echo '  make show-config TARGET=arm64 PACKAGES="coreutils"'
+	@echo '  make list-packages         List available package names'
+	@echo '  make print-live-packages   Show selected packages and dependencies'
+	@echo '  make run-arm64-disk        Refresh kernel and boot the existing ARM disk'
+	@echo 'Targets: x86_64 (default), aarch64 / arm64 (development port)'
+	@echo 'PACKAGES is optional; each target has its own default package set.'
+	@echo 'ARCH and LIVE_PACKAGES remain supported. x86 release builds: make iso-release.'
+
+ifeq ($(ARCH),aarch64)
+live: arm64-live
+packages:
+	python3 scripts/aarch64-live.py --packages-only
+else
+live: iso
+packages: live-package-archives
+endif
+
+list-packages:
+	@python3 -c 'from pathlib import Path; print("\n".join(sorted(p.parent.parent.name for p in Path("$(NEUTRINO_PACKAGES_ROOT)").glob("*/package/manifest.toml"))))'
+
+show-config: print-live-packages
+	@echo "Target:                 $(ARCH)"
+	@echo "Kernel compiler:        $(CXX)"
+	@echo "Image:                  $(TARGET_ISO)"
+	@echo "Port complete:          $(ARCH_PORT_COMPLETE)"
+ifeq ($(ARCH),aarch64)
+	@echo "Requested resolution:   $(if $(strip $(AARCH64_RESOLUTION)),$(AARCH64_RESOLUTION),automatic)"
+endif
+
+.PHONY: check-build-interface
+check-build-interface:
+	python3 tests/test_build_interface.py

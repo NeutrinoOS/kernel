@@ -19,3 +19,6 @@ userspace/deps/
 
 # drive images
 /*.img
+
+# Python tooling caches
+__pycache__/

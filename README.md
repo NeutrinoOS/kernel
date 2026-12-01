@@ -1,6 +1,60 @@
 # neutrino
 Neutrino is a novel, x86_64 kernel written in C++. More information to come
 
+## Build commands
+
+```sh
+make help
+make live TARGET=x86_64 PACKAGES="base-system coreutils"
+make run-live TARGET=arm64 PACKAGES="coreutils system-tools text-tools"
+```
+
+`live` builds a bootable live ISO; `run-live` builds it and starts QEMU.
+`TARGET` defaults to `x86_64`; `arm64` and `aarch64` select the ARM64
+QEMU development port. Quote package lists so Make receives them as one value.
+Dependencies are included automatically, and x86 module autoloading follows
+the selected driver packages. Omit `PACKAGES` for the target's
+default package set: the full installer/live environment on x86, or
+base-system, coreutils, system-tools, and text-tools on ARM64.
+
+Preview the selection or build only package archives with:
+
+```sh
+make list-packages
+make show-config TARGET=arm64 PACKAGES="coreutils"
+make packages TARGET=arm64 PACKAGES="coreutils"
+```
+
+`show-config` prints the resolved dependency order, compiler, and image path
+without building. `packages` builds the selected archives and dependencies
+without creating an image. ARM64 images require `base-system` in the resolved
+set; the normal command packages depend on it. Not every catalog package is
+ready for ARM64: the builder rejects foreign-architecture ELF payloads instead
+of producing an image with incompatible binaries.
+
+Images default to `out/neutrino.iso` on x86 and
+`out-aarch64/neutrino.iso` on ARM64. `OUT_DIR` and `BUILD_DIR` can select
+separate image/kernel build directories. The existing `ARCH`, `LIVE_PACKAGES`,
+`iso`, and ARM-specific commands remain available. Use one spelling per
+selector; conflicting aliases are rejected. Release-image targets currently
+apply to x86.
+
+ARM64 QEMU display modes can be requested with `RESOLUTION=WIDTHxHEIGHT`:
+
+```sh
+make run-live TARGET=arm64 RESOLUTION=1024x768 PACKAGES="coreutils neupak network-tools system-tools ffmpeg"
+```
+
+This is a boot-time setting and requires rebuilding the boot image and
+restarting QEMU. Omit it for automatic selection. The default firmware commonly
+exposes 640x480, 800x600, and 1024x768; unavailable modes fall back to a
+firmware-supported resolution. It also applies to `run-arm64-disk`, which
+refreshes the boot ISO while preserving the existing root disk.
+
+For an existing writable ARM64 disk, `make run-arm64-disk` refreshes the kernel
+while preserving its root filesystem. Package selection applies when building
+an image; it does not replace packages on an existing persistent disk.
+
 ## Building
 All of these methods will likely require some changes to variables defined at the top of the file, since some arch packages (ovmf firmware and cross-compilers) use somewhat nonstandard names and paths, as far as I'm aware. You'll want to have a C++20 conforming compiler that can output x86_64 ELF files (preferably GCC, and its accompanying binutils), git, xorriso, nasm, and make. You'll also want qemu-system-x86_64 and optionally OVMF firmware for make run and make debug targets.
 ### ISO
@@ -389,3 +443,11 @@ ACPI thermal-zone objects are also registered after the firmware namespace is
 fully initialized. Their `_TMP` readings appear as separate ACPI adapters in
 the same `sensors` output. Diagnostic modes that skip ACPI namespace
 initialization intentionally skip thermal-zone discovery as well.
+
+### ARM64 development boot
+
+`make run-arm64-live` builds and boots the single-core QEMU virt development
+image into the normal login and shell. `make check-arm64-userspace` and
+`make check-arm64-disk` exercise the production userspace and writable-root
+paths. See [the AArch64 port guide](src/arch/aarch64/README.md) for tools,
+firmware, disk-image handling, and current limitations.
