@@ -1,0 +1,42 @@
+# AArch64 port contract. Add files here only after their behavior is
+# implemented and covered by `make ARCH=aarch64 architecture-layer` or the
+# architecture bootstrap/runtime checks.
+entry.S
+bootstrap.cpp
+bootstrap.ld
+fpu.S
+vectors.S
+cpu_features.cpp
+exceptions.cpp
+gic.cpp
+gic.hpp
+mmu.cpp
+mmu.hpp
+memory/paging.cpp
+serial.cpp
+serial_platform.hpp
+syscall.cpp
+arch_contract/features.hpp
+arch_contract/hardware.hpp
+arch_contract/cache.hpp
+arch_contract/interrupts.hpp
+arch_contract/multiprocessing.hpp
+arch_contract/percpu.hpp
+arch_contract/registers.hpp
+arch_contract/segments.hpp
+arch_contract/syscalls.hpp
+platform/cpu.cpp
+platform/entropy.cpp
+platform/io.cpp
+platform/interrupt_controller.cpp
+platform/interrupts.cpp
+platform/memory_ops.cpp
+platform/multiprocessing.cpp
+platform/percpu.cpp
+platform/segments.cpp
+platform/timer.cpp
+platform/userspace.cpp
+tosh_sat_font.S
+userspace.S
+arch_contract/elf.hpp
+platform/device.cpp
