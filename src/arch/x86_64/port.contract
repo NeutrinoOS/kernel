@@ -20,3 +20,4 @@ arch_contract/multiprocessing.hpp
 arch_contract/segments.hpp
 arch_contract/cache.hpp
 arch_contract/elf.hpp
+platform/device.cpp

@@ -1,3 +1,4 @@
+#include "platform/device.hpp"
 #include "pci.hpp"
 
 #include "platform/hardware.hpp"
@@ -683,7 +684,7 @@ uint8_t find_capability(const PciDevice& device, uint8_t capability_id) {
     return 0;
 }
 
-bool enable_msi(const PciDevice& device, uint8_t vector, uint8_t apic_id) {
+static bool enable_msi_message(const PciDevice& device, const platform::device::MsiMessage& message) {
     uint8_t cap = find_capability(device, kMsiCapabilityId);
     if (cap == 0) {
         return false;
@@ -692,18 +693,19 @@ bool enable_msi(const PciDevice& device, uint8_t vector, uint8_t apic_id) {
     uint16_t control = read_config16(device, static_cast<uint8_t>(cap + 2));
     bool addr64 = (control & (1u << 7)) != 0;
     bool mask_capable = (control & (1u << 8)) != 0;
+    if ((!addr64 && message.address > UINT32_MAX) || message.data > UINT16_MAX) return false;
 
     write_config32(device,
                    static_cast<uint8_t>(cap + 4),
-                   0xFEE00000u | (static_cast<uint32_t>(apic_id) << 12));
+                   static_cast<uint32_t>(message.address));
 
     uint8_t data_offset = static_cast<uint8_t>(cap + 8);
     if (addr64) {
-        write_config32(device, static_cast<uint8_t>(cap + 8), 0);
+        write_config32(device, static_cast<uint8_t>(cap + 8), static_cast<uint32_t>(message.address >> 32));
         data_offset = static_cast<uint8_t>(cap + 12);
     }
 
-    write_config16(device, data_offset, vector);
+    write_config16(device, data_offset, static_cast<uint16_t>(message.data));
     if (mask_capable) {
         write_config32(device, static_cast<uint8_t>(data_offset + 4), 0);
     }
@@ -716,6 +718,18 @@ bool enable_msi(const PciDevice& device, uint8_t vector, uint8_t apic_id) {
     command |= static_cast<uint16_t>(1u << 10);
     write_config16(device, 0x04, command);
     return true;
+}
+
+bool enable_msi_current_cpu(const PciDevice& device, uint8_t vector) {
+    platform::device::MsiMessage message{};
+    return platform::device::current_cpu_msi(vector, message) && enable_msi_message(device, message);
+}
+
+// Compatibility entry point for existing x86 module binaries. The platform
+// validates the routing ID and owns all message encoding.
+bool enable_msi(const PciDevice& device, uint8_t vector, uint8_t processor_id) {
+    platform::device::MsiMessage message{};
+    return platform::device::processor_msi(processor_id, vector, message) && enable_msi_message(device, message);
 }
 
 }  // namespace pci

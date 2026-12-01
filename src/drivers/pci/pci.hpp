@@ -55,6 +55,8 @@ const char* subclass_name(uint8_t class_code, uint8_t subclass);
 const char* prog_if_name(uint8_t class_code, uint8_t subclass,
                          uint8_t prog_if);
 uint8_t find_capability(const PciDevice& device, uint8_t capability_id);
+// Returns false when the platform cannot route PCI MSI; polling remains valid.
+bool enable_msi_current_cpu(const PciDevice& device, uint8_t vector);
 bool enable_msi(const PciDevice& device, uint8_t vector, uint8_t apic_id);
 
 }  // namespace pci

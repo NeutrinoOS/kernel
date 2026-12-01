@@ -1,3 +1,4 @@
+#include "drivers/device.hpp"
 #include "platform/cpu.hpp"
 #include "kernel/module.hpp"
 
@@ -636,6 +637,17 @@ bool resolve_external_symbol(const char* name, uint64_t& out_value) {
         uint64_t value;
     };
     const Export exports[] = {
+        {"_ZN6driver11dma_consumeEv", reinterpret_cast<uint64_t>(&driver::dma_consume)},
+        {"_ZN6driver11dma_publishEv", reinterpret_cast<uint64_t>(&driver::dma_publish)},
+        {"_ZN6driver11read_mmio32EPVKv", reinterpret_cast<uint64_t>(&driver::read_mmio32)},
+        {"_ZN6driver11release_dmaERNS_9DmaBufferE", reinterpret_cast<uint64_t>(&driver::release_dma)},
+        {"_ZN6driver12allocate_dmaERKN3pci9PciDeviceEmRNS_9DmaBufferEh", reinterpret_cast<uint64_t>(&driver::allocate_dma)},
+        {"_ZN6driver12write_mmio32EPVvj", reinterpret_cast<uint64_t>(&driver::write_mmio32)},
+        {"_ZN6driver8map_mmioEmm", reinterpret_cast<uint64_t>(&driver::map_mmio)},
+        {"_ZN3pci22enable_msi_current_cpuERKNS_9PciDeviceEh", reinterpret_cast<uint64_t>(&pci::enable_msi_current_cpu)},
+        {"_ZN8platform3cpu18disable_interruptsEv", reinterpret_cast<uint64_t>(&platform::cpu::disable_interrupts)},
+        {"_ZN8platform3cpu18restore_interruptsEm", reinterpret_cast<uint64_t>(&platform::cpu::restore_interrupts)},
+        {"_ZN8platform3cpu5relaxEv", reinterpret_cast<uint64_t>(&platform::cpu::relax)},
         {"_Z11log_message8LogLevelPKcz",
          reinterpret_cast<uint64_t>(&log_message)},
         {"_Z15paging_map_pagemmm",
