@@ -1,6 +1,12 @@
 #include "hid_keyboard.hpp"
 
 #include "drivers/input/keyboard.hpp"
+#include "drivers/usb/usb_core.hpp"
+#include "drivers/log/logging.hpp"
+#include "kernel/module.hpp"
+#include "kernel/scheduler.hpp"
+#include "kernel/time.hpp"
+
 
 namespace usb::hid {
 namespace {
@@ -150,3 +156,70 @@ void handle_keyboard_report(KeyboardState& state,
 }
 
 }  // namespace usb::hid
+
+// Boot keyboards support fetching the current input report through endpoint
+// zero. Polling it keeps input usable on hosts whose interrupt-transfer API
+// has not been implemented yet, without blocking on an unchanged interrupt IN.
+
+namespace {
+
+struct PolledKeyboard {
+    usb::Transport transport;
+    usb::hid::KeyboardState state;
+    uint8_t interface_number;
+    bool active;
+};
+
+PolledKeyboard g_keyboards[8]{};
+uint64_t g_last_keyboard_poll = 0;
+
+void poll_keyboards() {
+    const uint64_t now = timekeeping::nanoseconds_since_boot();
+    if (now - g_last_keyboard_poll < 10000000ull) return;
+    g_last_keyboard_poll = now;
+    for (auto& keyboard : g_keyboards) {
+        if (!keyboard.active) continue;
+        uint8_t report[8]{};
+        const usb::ControlRequest request{0xa1, 1, 0x100,
+                                          keyboard.interface_number, sizeof(report)};
+        if (keyboard.transport.control(keyboard.transport.context, request, report) ==
+            usb::TransferStatus::Ok) {
+            usb::hid::handle_keyboard_report(keyboard.state, report, sizeof(report));
+        }
+    }
+}
+
+bool probe_keyboard(const usb::Device& device) {
+    if (device.transport.control == nullptr) return false;
+    for (size_t i = 0; i < device.interface_count; ++i) {
+        const auto& interface = device.interfaces[i];
+        if (interface.class_code != 3 || interface.subclass != 1 ||
+            interface.protocol != 1 || interface.alternate_setting != 0) continue;
+        for (auto& keyboard : g_keyboards) {
+            if (keyboard.active) continue;
+            // Select the fixed 8-byte boot report before interpreting usages.
+            const usb::ControlRequest protocol{0x21, 0x0b, 0, interface.number, 0};
+            if (device.transport.control(device.transport.context, protocol, nullptr) !=
+                usb::TransferStatus::Ok) return false;
+            keyboard.transport = device.transport;
+            keyboard.interface_number = interface.number;
+            usb::hid::init_keyboard_state(keyboard.state);
+            if (!scheduler::register_poll(poll_keyboards)) return false;
+            keyboard.active = true;
+            log_message(LogLevel::Info, "USB keyboard: boot interface %u ready",
+                        static_cast<unsigned int>(interface.number));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool initialize_keyboard_driver() {
+    return usb::register_class_driver("usb-keyboard", probe_keyboard);
+}
+
+}  // namespace
+
+KERNEL_BUILTIN_MODULE(usb_keyboard_module, "usb-keyboard",
+                      kernel_module::Phase::Bus, initialize_keyboard_driver,
+                      nullptr, 0);
