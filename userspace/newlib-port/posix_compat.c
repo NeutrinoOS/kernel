@@ -468,7 +468,7 @@ pid_t waitpid(pid_t pid, int* status, int options) {
 
 int sched_yield(void) {
     /* The kernel scheduler is preemptive; this is a successful yield point. */
-    __asm__ volatile("pause" ::: "memory");
+    neutrino_cpu_relax();
     return 0;
 }
 

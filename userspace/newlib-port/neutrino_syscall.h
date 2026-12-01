@@ -132,6 +132,7 @@ static inline long neutrino_raw_syscall4(long number,
                                          long argument2,
                                          long argument3,
                                          long argument4) {
+#if defined(__x86_64__)
     register long r10 __asm__("r10") = argument4;
     long result;
     __asm__ volatile("syscall"
@@ -143,6 +144,23 @@ static inline long neutrino_raw_syscall4(long number,
                        "r"(r10)
                      : "rcx", "r11", "memory");
     return result;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = argument1;
+    register long x1 __asm__("x1") = argument2;
+    register long x2 __asm__("x2") = argument3;
+    register long x3 __asm__("x3") = argument4;
+    register long x6 __asm__("x6") = 0;
+    register long x7 __asm__("x7") = 0;
+    register long x8 __asm__("x8") = number;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x6), "r"(x7),
+                       "r"(x8)
+                     : "cc", "memory");
+    return x0;
+#else
+#error "Neutrino raw syscalls are not implemented for this architecture"
+#endif
 }
 
 static inline long neutrino_raw_syscall3(long number,
@@ -165,4 +183,12 @@ static inline long neutrino_raw_syscall1(long number, long argument1) {
 
 static inline long neutrino_raw_syscall0(long number) {
     return neutrino_raw_syscall4(number, 0, 0, 0, 0);
+}
+
+static inline void neutrino_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    __asm__ volatile("pause" ::: "memory");
+#endif
 }

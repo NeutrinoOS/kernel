@@ -5,6 +5,7 @@
 
 SHELL := /bin/bash
 
+ARCH ?= x86_64
 NEUTRINO_RELEASE ?= 0
 ifeq ($(NEUTRINO_RELEASE),1)
 OBJ_DIR := build-release
@@ -13,17 +14,30 @@ else
 OBJ_DIR := build
 NEWLIB_DEBUG_FLAGS := -g
 endif
+ifneq ($(ARCH),x86_64)
+OBJ_DIR := $(OBJ_DIR)-$(ARCH)
+endif
+ifeq ($(ARCH),aarch64)
+NEWLIB_TARGET := aarch64-elf
+NEWLIB_TOOL_PREFIX := aarch64-linux-gnu-
+NEWLIB_ARCH_FLAGS := -mno-outline-atomics
+else ifeq ($(ARCH),x86_64)
+NEWLIB_TARGET := x86_64-elf
+NEWLIB_TOOL_PREFIX := x86_64-elf-
+NEWLIB_ARCH_FLAGS := -m64 -mno-red-zone -mno-avx -mno-avx512f
+else
+$(error Unsupported userspace ARCH '$(ARCH)')
+endif
 DEPS_DIR := deps
 NEWLIB_SOURCE_DIR ?= $(DEPS_DIR)/newlib-cygwin
 NEWLIB_PORT_DIR := newlib-port
 NEWLIB_BUILD_DIR := $(OBJ_DIR)/newlib-pie-build
 NEWLIB_CONFIG_STAMP := $(NEWLIB_BUILD_DIR)/.neutrino-multithread-configured
 NEWLIB_SYSROOT := $(OBJ_DIR)/newlib-pie-sysroot
-NEWLIB_TARGET := x86_64-elf
-NEWLIB_CC ?= $(NEWLIB_TARGET)-gcc
-NEWLIB_CXX ?= $(NEWLIB_TARGET)-g++
-NEWLIB_AR ?= $(NEWLIB_TARGET)-ar
-NEWLIB_RANLIB ?= $(NEWLIB_TARGET)-ranlib
+NEWLIB_CC ?= $(NEWLIB_TOOL_PREFIX)gcc
+NEWLIB_CXX ?= $(NEWLIB_TOOL_PREFIX)g++
+NEWLIB_AR ?= $(NEWLIB_TOOL_PREFIX)ar
+NEWLIB_RANLIB ?= $(NEWLIB_TOOL_PREFIX)ranlib
 NEWLIB_JOBS ?= 4
 NEWLIB_INCLUDE_DIR := $(NEWLIB_SYSROOT)/$(NEWLIB_TARGET)/include
 NEWLIB_PLATFORM_INCLUDE_DIR := $(NEWLIB_SYSROOT)/include
@@ -49,9 +63,11 @@ NEWLIB_PORT_OBJECTS := $(NEWLIB_PORT_OBJ_DIR)/start.o \
                        $(NEWLIB_PORT_OBJ_DIR)/libc_optimizations.o \
                        $(NEWLIB_PORT_OBJ_DIR)/cxx_abi.o \
                        $(NEWLIB_PORT_OBJ_DIR)/malloc_locks.o
+ifeq ($(ARCH),aarch64)
+NEWLIB_PORT_OBJECTS := $(filter-out $(NEWLIB_PORT_OBJ_DIR)/libc_optimizations.o,$(NEWLIB_PORT_OBJECTS))
+endif
 NEWLIB_CFLAGS := -O2 $(NEWLIB_DEBUG_FLAGS) -ffreestanding -fno-builtin \
-                 -fno-stack-protector -nostdlib -m64 -mno-red-zone \
-                 -mno-avx -mno-avx512f -fPIE -D_POSIX_THREADS=200809L
+                 -fno-stack-protector -nostdlib $(NEWLIB_ARCH_FLAGS) -fPIE -D_POSIX_THREADS=200809L
 NEWLIB_PORT_CFLAGS := $(NEWLIB_CFLAGS) -std=c11 -Wall -Wextra -Wpedantic \
                       -I$(NEWLIB_PORT_DIR)/include \
                       -isystem $(NEWLIB_INCLUDE_DIR) -I$(NEWLIB_PORT_DIR)
@@ -87,7 +103,7 @@ $(NEWLIB_CONFIG_STAMP): $(NEWLIB_SOURCE_DIR)/newlib/configure
 			--enable-newlib-io-long-long \
 			--enable-newlib-register-fini \
 			CC=$(NEWLIB_CC) AR=$(NEWLIB_AR) RANLIB=$(NEWLIB_RANLIB) \
-			CFLAGS='-O2 $(NEWLIB_DEBUG_FLAGS) -ffreestanding -fno-stack-protector -mno-red-zone -mno-avx -mno-avx512f -fPIE'
+			CFLAGS='-O2 $(NEWLIB_DEBUG_FLAGS) -ffreestanding -fno-stack-protector $(NEWLIB_ARCH_FLAGS) -fPIE'
 	@touch $@
 
 $(NEWLIB_BUILD_DIR)/Makefile: $(NEWLIB_CONFIG_STAMP)

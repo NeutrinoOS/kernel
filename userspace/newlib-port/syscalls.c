@@ -45,7 +45,7 @@ __attribute__((noreturn))
 void _exit(int status) {
     (void)neutrino_raw_syscall1(NEUTRINO_EXIT, (uint16_t)status);
     for (;;) {
-        __asm__ volatile("ud2");
+        __builtin_trap();
     }
 }
 
@@ -631,7 +631,7 @@ int stat(const char* path, struct stat* status) {
     return _stat(path, status);
 }
 
-clock_t times(struct tms* usage) {
+clock_t _times(struct tms* usage) {
     struct timespec now;
     if (usage != NULL) {
         *usage = (struct tms){0};
@@ -643,11 +643,21 @@ clock_t times(struct tms* usage) {
                      now.tv_nsec / (1000000000L / CLOCKS_PER_SEC));
 }
 
-int link(const char* existing_path, const char* new_path) {
+int _link(const char* existing_path, const char* new_path) {
     (void)existing_path;
     (void)new_path;
     errno = ENOSYS;
     return -1;
+}
+
+/* Newlib's reentrant wrappers call the underscored platform hooks. Keep the
+ * public entry points for consumers that resolve them directly as well. */
+clock_t times(struct tms* usage) {
+    return _times(usage);
+}
+
+int link(const char* existing_path, const char* new_path) {
+    return _link(existing_path, new_path);
 }
 
 int isatty(int fd) {

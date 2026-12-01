@@ -67,7 +67,7 @@ static unsigned char g_initializations_lock;
 
 static void lock_initializations(void) {
     while (__atomic_test_and_set(&g_initializations_lock, __ATOMIC_ACQUIRE)) {
-        __asm__ volatile("pause");
+        neutrino_cpu_relax();
     }
 }
 
@@ -137,7 +137,7 @@ static int initialize_dynamic_object(uintptr_t handle, int mode) {
             if (__atomic_load_n(&initialization->owner, __ATOMIC_RELAXED) == thread) {
                 return 0;
             }
-            __asm__ volatile("pause");
+            neutrino_cpu_relax();
             continue;
         }
         uint32_t expected = 0;

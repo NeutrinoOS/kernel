@@ -4,9 +4,26 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 userspace_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
-neutrino_sysroot=${NEUTRINO_SYSROOT:-"$userspace_dir/build/newlib-pie-sysroot"}
-neutrino_target=${NEUTRINO_TARGET:-x86_64-elf}
-neutrino_cc=${NEUTRINO_CROSS_CC:-"$neutrino_target-gcc"}
+case "${ARCH:-${NEUTRINO_TARGET:-x86_64-elf}}" in
+    aarch64|aarch64-elf)
+        default_target=aarch64-elf
+        default_compiler=aarch64-linux-gnu-gcc
+        default_build=build-aarch64
+        architecture_flags="-mno-outline-atomics"
+        architecture_link_flags="-Wl,-z,max-page-size=4096"
+        ;;
+    x86_64|x86_64-elf)
+        default_target=x86_64-elf
+        default_compiler=x86_64-elf-gcc
+        default_build=build
+        architecture_flags="-m64 -mno-red-zone -mno-avx -mno-avx512f"
+        architecture_link_flags=
+        ;;
+    *) printf 'neutrino-cc: unsupported architecture\n' >&2; exit 1 ;;
+esac
+neutrino_sysroot=${NEUTRINO_SYSROOT:-"$userspace_dir/$default_build/newlib-pie-sysroot"}
+neutrino_target=${NEUTRINO_TARGET:-$default_target}
+neutrino_cc=${NEUTRINO_CROSS_CC:-$default_compiler}
 target_root="$neutrino_sysroot/$neutrino_target"
 compiler_include=$("$neutrino_cc" -print-file-name=include)
 
@@ -48,10 +65,9 @@ common_flags="
     -fno-builtin
     -fno-stack-protector
     -nostdlib
-    -m64
-    -mno-red-zone
-    -mno-avx
-    -mno-avx512f
+    -U__linux__ -U__linux -Ulinux -U__gnu_linux__
+    -D__NEUTRINO__=1
+    $architecture_flags
     -fPIE
 "
 
@@ -83,7 +99,7 @@ if [ "$shared_link" -eq 1 ]; then
         -isystem "$neutrino_sysroot/include" \
         -isystem "$target_root/include" \
         -isystem "$compiler_include" \
-        -L"$target_root/lib" -Wl,-shared,-z,noexecstack \
+        $architecture_link_flags -L"$target_root/lib" -Wl,-shared,-z,noexecstack \
         "$@" $shared_soname_flag -lgcc
 fi
 
@@ -106,7 +122,7 @@ exec "$neutrino_cc" $common_flags \
     -isystem "$neutrino_sysroot/include" \
     -isystem "$target_root/include" \
     -isystem "$compiler_include" \
-    -pie -Wl,--no-dynamic-linker,-z,noexecstack,-E \
+    $architecture_link_flags -L"$target_root/lib" -pie -Wl,--no-dynamic-linker,-z,noexecstack,-E \
     "$crt0" "$@" \
     -Wl,--start-group "$platform_library" "$libc" "$libm" -lgcc \
     -Wl,--end-group
