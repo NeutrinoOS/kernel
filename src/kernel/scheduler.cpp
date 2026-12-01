@@ -6,15 +6,15 @@
 #include "drivers/log/logging.hpp"
 #include "drivers/console/console.hpp"
 #include "lib/mem.hpp"
-#include "arch/x86_64/cpu_features.hpp"
-#include "arch/x86_64/gdt.hpp"
-#include "arch/x86_64/lapic.hpp"
-#include "arch/x86_64/tss.hpp"
-#include "arch/x86_64/registers.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/features.hpp"
+#include "platform/cpu.hpp"
+#include "platform/segments.hpp"
+#include "platform/interrupt_controller.hpp"
+#include "platform/registers.hpp"
+#include "platform/memory.hpp"
 #include "userspace.hpp"
-#include "arch/x86_64/percpu.hpp"
-#include "arch/x86_64/smp.hpp"
+#include "platform/percpu.hpp"
+#include "platform/multiprocessing.hpp"
 #include "descriptor.hpp"
 #include "debug_heartbeat.hpp"
 #include "error.hpp"
@@ -50,9 +50,7 @@ uint64_t g_slice_start_ticks[percpu::kMaxCpus]{};
 uint64_t g_slice_duration_ticks[percpu::kMaxCpus]{};
 
 [[maybe_unused]] void halt_system() {
-    for (;;) {
-        asm volatile("hlt");
-    }
+    platform::cpu::halt();
 }
 
 RunQueue& queue_for_cpu(size_t idx) {
@@ -297,18 +295,15 @@ void prepare_frame_for_task(process::Task& proc,
                                syscall::SyscallFrame& frame) {
     int64_t wait_result = 0;
     if (process::consume_wait_result(proc, wait_result)) {
-        proc.context.rax = static_cast<uint64_t>(wait_result);
+        syscall::set_return_value(proc.context,
+                                  static_cast<uint64_t>(wait_result));
     }
     if (proc.has_context) {
         frame = proc.context;
     } else {
-        memset(&frame, 0, sizeof(frame));
-        frame.user_rip = proc.user_ip;
-        frame.user_rsp = proc.user_sp;
-        frame.user_rflags = 0x202;
-        frame.r11 = 0x202;
+        syscall::initialize_user_frame(frame, proc.user_ip, proc.user_sp);
     }
-    frame.user_rflags = syscall::sanitize_user_rflags(frame.user_rflags);
+    syscall::set_user_state(frame, syscall::user_state(frame));
     if (!proc.has_context) {
         log_message(LogLevel::Debug,
                     "Scheduler: starting tid=%u image=%s code=%016llx+%zu rip=%016llx stack=%016llx..%016llx rsp=%016llx",
@@ -322,54 +317,8 @@ void prepare_frame_for_task(process::Task& proc,
                     static_cast<unsigned long long>(proc.user_sp));
     }
 
-    set_rsp0(proc.kernel_stack_top);
+    platform::segments::set_kernel_stack(proc.kernel_stack_top);
     cpu::restore_fpu_state(proc.fpu_state);
-}
-
-void capture_from_interrupt(const InterruptFrame& in,
-                            syscall::SyscallFrame& out) {
-    out.rax = in.rax;
-    out.rbx = in.rbx;
-    out.rcx = in.rcx;
-    out.rdx = in.rdx;
-    out.rsi = in.rsi;
-    out.rdi = in.rdi;
-    out.rbp = in.rbp;
-    out.r8  = in.r8;
-    out.r9  = in.r9;
-    out.r10 = in.r10;
-    out.r11 = in.r11;
-    out.r12 = in.r12;
-    out.r13 = in.r13;
-    out.r14 = in.r14;
-    out.r15 = in.r15;
-    out.user_rip = in.rip;
-    out.user_rsp = in.rsp;
-    out.user_rflags = in.rflags;
-}
-
-void apply_to_interrupt(const syscall::SyscallFrame& in,
-                        InterruptFrame& out) {
-    out.rax = in.rax;
-    out.rbx = in.rbx;
-    out.rcx = in.rcx;
-    out.rdx = in.rdx;
-    out.rsi = in.rsi;
-    out.rdi = in.rdi;
-    out.rbp = in.rbp;
-    out.r8  = in.r8;
-    out.r9  = in.r9;
-    out.r10 = in.r10;
-    out.r11 = in.r11;
-    out.r12 = in.r12;
-    out.r13 = in.r13;
-    out.r14 = in.r14;
-    out.r15 = in.r15;
-    out.rip = in.user_rip;
-    out.rsp = in.user_rsp;
-    out.rflags = syscall::sanitize_user_rflags(in.user_rflags);
-    out.cs = USER_CS;
-    out.ss = USER_DS;
 }
 
 }  // namespace
@@ -559,8 +508,8 @@ void enqueue(process::Task* proc) {
     percpu::Cpu* target_cpu = percpu::cpu_from_index(target);
     if (target_cpu != nullptr && target_cpu->registered &&
         target_cpu != current_cpu) {
-        lapic::send_ipi(target_cpu->lapic_id,
-                        lapic::kSchedulerWakeVector);
+        platform::interrupt_controller::wake(
+            percpu::hardware_id(*target_cpu));
     }
 }
 
@@ -588,14 +537,14 @@ void remove(process::Task* proc) {
         if (next == nullptr) {
             process::set_current(nullptr);
             fs::block_cache::service_idle_flush();
-            asm volatile("pause");
-            asm volatile("sti; hlt");
+            platform::cpu::relax();
+            platform::cpu::wait_for_interrupt();
             continue;
         }
         if (next->is_kernel_task) {
             process::set_current(next);
-            set_rsp0(next->kernel_stack_top);
-            asm volatile("sti");
+            platform::segments::set_kernel_stack(next->kernel_stack_top);
+            platform::cpu::enable_interrupts();
             if (next->kernel_entry != nullptr) {
                 next->kernel_entry(*next);
             }
@@ -615,7 +564,7 @@ void remove(process::Task* proc) {
             QueueGuard guard;
             begin_timeslice_locked(next);
         }
-        set_rsp0(next->kernel_stack_top);
+        platform::segments::set_kernel_stack(next->kernel_stack_top);
         userspace::enter_task(*next);
         log_message(LogLevel::Error,
                     "Scheduler: task %u returned unexpectedly",
@@ -633,7 +582,7 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
 
     process::State current_state = process::load_state(*current_proc);
     while (current_state == process::State::Waking) {
-        asm volatile("pause");
+        platform::cpu::relax();
         current_state = process::load_state(*current_proc);
     }
     bool terminated = current_state == process::State::Terminated;
@@ -644,11 +593,12 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
         current_proc->context = frame;
         int64_t wait_result = 0;
         if (process::consume_wait_result(*current_proc, wait_result)) {
-            current_proc->context.rax = static_cast<uint64_t>(wait_result);
+            syscall::set_return_value(current_proc->context,
+                                      static_cast<uint64_t>(wait_result));
         }
         current_proc->has_context = true;
-        current_proc->user_ip = frame.user_rip;
-        current_proc->user_sp = frame.user_rsp;
+        current_proc->user_ip = syscall::instruction_pointer(frame);
+        current_proc->user_sp = syscall::stack_pointer(frame);
         current_proc->fs_base = cpu::read_fs_base();
         if (suspending) {
             process::State expected = process::State::Suspending;
@@ -681,7 +631,7 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
         // Run any ready kernel tasks immediately (they have no userspace frame)
         while (next != nullptr && next->is_kernel_task) {
             process::set_current(next);
-            set_rsp0(next->kernel_stack_top);
+            platform::segments::set_kernel_stack(next->kernel_stack_top);
             if (next->kernel_entry != nullptr) {
                 next->kernel_entry(*next);
             }
@@ -701,7 +651,7 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
 
         if (terminated) {
             process::set_current(nullptr);
-            paging_switch_cr3(paging_kernel_cr3());
+            paging_switch_address_space(paging_kernel_address_space());
             cpu::write_fs_base(0);
             process::defer_reclaim(*current_proc);
             current_proc = nullptr;
@@ -723,18 +673,18 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
             if (state == process::State::Running) {
                 process::set_current(current_proc);
                 prepare_frame_for_task(*current_proc, frame);
-                asm volatile("pause");
+                platform::cpu::relax();
                 return;
             }
         }
 
         process::set_current(nullptr);
-        paging_switch_cr3(paging_kernel_cr3());
+        paging_switch_address_space(paging_kernel_address_space());
         cpu::write_fs_base(0);
 
         do {
             fs::block_cache::service_idle_flush();
-            asm volatile("sti; hlt; cli" ::: "memory");
+            platform::cpu::wait_for_interrupt_disabled();
             next = pop_next_runnable(run_kernel_tasks, run_realtime_kernel_tasks);
         } while (next == nullptr);
     }
@@ -755,14 +705,14 @@ void reschedule(syscall::SyscallFrame& frame) {
 }
 
 void reschedule_from_interrupt(InterruptFrame& frame) {
-    if ((frame.cs & 0x3) == 0) {
+    if (!interrupt_context::from_user(frame)) {
         return;
     }
 
     syscall::SyscallFrame state{};
-    capture_from_interrupt(frame, state);
+    interrupt_context::capture(frame, state);
     reschedule_impl(state, false, true);
-    apply_to_interrupt(state, frame);
+    interrupt_context::apply(state, frame);
 }
 
 void tick(InterruptFrame& frame) {
@@ -778,7 +728,7 @@ void tick(InterruptFrame& frame) {
         debug_heartbeat::tick(tick);
         process::wake_ready_sleepers(tick);
     }
-    if ((frame.cs & 0x3) != 0) {
+    if (interrupt_context::from_user(frame)) {
         process::Task* current_proc = process::current();
         bool expired = false;
         {
@@ -795,7 +745,7 @@ void tick(InterruptFrame& frame) {
 }
 
 [[noreturn]] void run_cpu() {
-    asm volatile("sti");
+    platform::cpu::enable_interrupts();
     run_loop();
 }
 

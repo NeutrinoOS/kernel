@@ -1,6 +1,7 @@
 #include "console.hpp"
 #include "drivers/console/framebuffer_renderer.hpp"
-#include "../../arch/x86_64/memory/paging.hpp"
+#include "platform/cpu.hpp"
+#include "platform/memory.hpp"
 
 #include <stdarg.h>
 
@@ -761,7 +762,7 @@ void Console::begin_cursor_update() {
     while (__atomic_exchange_n(&cursor_update_depth,
                                1,
                                __ATOMIC_ACQUIRE) != 0) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
     if (cursor_drawn) {
         toggle_cursor();

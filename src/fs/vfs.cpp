@@ -1,4 +1,5 @@
 #include "vfs.hpp"
+#include "platform/cpu.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,7 +38,7 @@ volatile int g_vfs_lock = 0;
 
 void lock() {
     while (__atomic_test_and_set(&g_vfs_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 

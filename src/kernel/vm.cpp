@@ -1,6 +1,7 @@
 #include "vm.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
+#include "platform/cpu.hpp"
 #include "kernel/memory/physical_allocator.hpp"
 #include "kernel/page_cache.hpp"
 #include "kernel/sync.hpp"
@@ -29,7 +30,7 @@ public:
             // The lock owner may be waiting for this CPU to acknowledge a
             // TLB shootdown.  Briefly admit the IPI while contended, even if
             // this path was entered from an interrupt frame with IF clear.
-            asm volatile("sti; pause; cli" ::: "memory");
+            platform::cpu::relax_with_interrupts();
         }
     }
 
@@ -57,7 +58,7 @@ struct VmArea {
 };
 
 struct AddressSpaceState {
-    uint64_t cr3;
+    AddressSpaceHandle address_space;
     uint64_t next_user_code;
     uint64_t next_user_stack;
     VmArea areas[kMaxVmAreas];
@@ -83,23 +84,23 @@ bool page_aligned_length(size_t length, size_t& out) {
     return out != 0;
 }
 
-void rollback_user_pages(uint64_t cr3, uint64_t base, size_t page_count) {
+void rollback_user_pages(AddressSpaceHandle address_space, uint64_t base, size_t page_count) {
     for (size_t i = 0; i < page_count; ++i) {
         uint64_t phys = 0;
-        if (paging_unmap_page_cr3(
-                cr3, base + static_cast<uint64_t>(i) * kPageSize, phys)) {
+        if (paging_unmap_page_in_address_space(
+                address_space, base + static_cast<uint64_t>(i) * kPageSize, phys)) {
             memory::free_user_page(phys);
         }
     }
 }
 
-AddressSpaceState* find_address_space_state_locked(uint64_t cr3,
+AddressSpaceState* find_address_space_state_locked(AddressSpaceHandle address_space,
                                                    bool create) {
-    if (cr3 == 0) {
+    if (address_space == 0) {
         return nullptr;
     }
     for (auto& state : g_address_space_states) {
-        if (state.in_use && state.cr3 == cr3) {
+        if (state.in_use && state.address_space == address_space) {
             return &state;
         }
     }
@@ -111,7 +112,7 @@ AddressSpaceState* find_address_space_state_locked(uint64_t cr3,
             continue;
         }
         state.in_use = true;
-        state.cr3 = cr3;
+        state.address_space = address_space;
         state.next_user_code = kUserCodeBase;
         state.next_user_stack = kUserStackCeiling;
         for (auto& area : state.areas) {
@@ -169,7 +170,7 @@ VmArea* allocate_area_locked(AddressSpaceState& state) {
     return nullptr;
 }
 
-bool register_area(uint64_t cr3,
+bool register_area(AddressSpaceHandle address_space,
                    uint64_t base,
                    uint64_t length,
                    uint64_t flags,
@@ -178,7 +179,7 @@ bool register_area(uint64_t cr3,
                    uint64_t reservation_length = 0) {
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, true);
+        find_address_space_state_locked(address_space, true);
     const uint64_t occupied_base =
         reservation_length != 0 ? reservation_base : base;
     const uint64_t occupied_length =
@@ -221,24 +222,24 @@ bool unregister_area_locked(AddressSpaceState& state,
     return false;
 }
 
-bool unregister_area(uint64_t cr3,
+bool unregister_area(AddressSpaceHandle address_space,
                      uint64_t base,
                      uint64_t length,
                      vm::MappingKind* out_kind = nullptr) {
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     return state != nullptr &&
            unregister_area_locked(*state, base, length, out_kind);
 }
 
-bool set_area_resident_pages(uint64_t cr3,
+bool set_area_resident_pages(AddressSpaceHandle address_space,
                              uint64_t base,
                              uint64_t length,
                              uint64_t pages) {
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     if (state == nullptr) {
         return false;
     }
@@ -264,9 +265,9 @@ bool materialize_anonymous_page_locked(AddressSpaceState& state,
 
     uint64_t page = align_down(address, kPageSize);
     uint64_t existing = 0;
-    if (paging_resolve_cr3(state.cr3, page, existing)) {
+    if (paging_resolve_in_address_space(state.address_space, page, existing)) {
         uint64_t existing_flags = 0;
-        return paging_flags_cr3(state.cr3, page, existing_flags) &&
+        return paging_flags_in_address_space(state.address_space, page, existing_flags) &&
                (existing_flags & PAGE_FLAG_USER) != 0 &&
                (!write || (existing_flags & PAGE_FLAG_WRITE) != 0) &&
                (!execute ||
@@ -287,7 +288,7 @@ bool materialize_anonymous_page_locked(AddressSpaceState& state,
     if ((area->flags & vm::kMapExecute) == 0) {
         page_flags |= PAGE_FLAG_NO_EXECUTE;
     }
-    if (!paging_map_page_cr3(state.cr3, page, phys, page_flags)) {
+    if (!paging_map_page_in_address_space(state.address_space, page, phys, page_flags)) {
         memory::free_user_page(phys);
         return false;
     }
@@ -308,8 +309,8 @@ bool copy_private_file_page_locked(AddressSpaceState& state,
     uint64_t page = align_down(address, kPageSize);
     uint64_t source_phys = 0;
     uint64_t source_flags = 0;
-    if (!paging_resolve_cr3(state.cr3, page, source_phys) ||
-        !paging_flags_cr3(state.cr3, page, source_flags) ||
+    if (!paging_resolve_in_address_space(state.address_space, page, source_phys) ||
+        !paging_flags_in_address_space(state.address_space, page, source_flags) ||
         (source_flags & PAGE_FLAG_USER) == 0) {
         return false;
     }
@@ -326,10 +327,10 @@ bool copy_private_file_page_locked(AddressSpaceState& state,
     memcpy(destination, source, kPageSize);
 
     uint64_t unmapped_phys = 0;
-    if (!paging_unmap_page_cr3(state.cr3, page, unmapped_phys) ||
+    if (!paging_unmap_page_in_address_space(state.address_space, page, unmapped_phys) ||
         unmapped_phys != align_down(source_phys, kPageSize) ||
-        !paging_map_page_cr3(
-            state.cr3,
+        !paging_map_page_in_address_space(
+            state.address_space,
             page,
             private_phys,
             PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_MANAGED |
@@ -337,7 +338,7 @@ bool copy_private_file_page_locked(AddressSpaceState& state,
                      ? PAGE_FLAG_NO_EXECUTE
                      : 0))) {
         if (unmapped_phys != 0) {
-            (void)paging_map_page_cr3(state.cr3,
+            (void)paging_map_page_in_address_space(state.address_space,
                                       page,
                                       unmapped_phys,
                                       source_flags &
@@ -397,7 +398,7 @@ bool grow_stack_locked(AddressSpaceState& state,
     for (uint64_t page = guard_base; page < stack.base;
          page += kPageSize) {
         uint64_t ignored_phys = 0;
-        if (paging_resolve_cr3(state.cr3, page, ignored_phys)) {
+        if (paging_resolve_in_address_space(state.address_space, page, ignored_phys)) {
             return false;
         }
     }
@@ -408,21 +409,21 @@ bool grow_stack_locked(AddressSpaceState& state,
     for (size_t i = 0; i < added_pages; ++i) {
         uint64_t phys = memory::alloc_user_page();
         if (phys == 0) {
-            rollback_user_pages(state.cr3, new_base, i);
+            rollback_user_pages(state.address_space, new_base, i);
             return false;
         }
         auto* page_data = static_cast<uint8_t*>(paging_phys_to_virt(phys));
         memset(page_data, 0, kPageSize);
         const uint64_t virt =
             new_base + static_cast<uint64_t>(i) * kPageSize;
-        if (!paging_map_page_cr3(state.cr3,
+        if (!paging_map_page_in_address_space(state.address_space,
                                  virt,
                                  phys,
                                  PAGE_FLAG_WRITE | PAGE_FLAG_USER |
                                      PAGE_FLAG_MANAGED |
                                      PAGE_FLAG_NO_EXECUTE)) {
             memory::free_user_page(phys);
-            rollback_user_pages(state.cr3, new_base, i);
+            rollback_user_pages(state.address_space, new_base, i);
             return false;
         }
     }
@@ -435,13 +436,13 @@ bool grow_stack_locked(AddressSpaceState& state,
     return true;
 }
 
-bool resolve_managed_fault(uint64_t cr3,
+bool resolve_managed_fault(AddressSpaceHandle address_space,
                            uint64_t address,
                            bool write,
                            bool execute) {
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     if (state == nullptr) {
         return false;
     }
@@ -464,13 +465,13 @@ bool resolve_managed_fault(uint64_t cr3,
     return false;
 }
 
-uint64_t count_present_pages(uint64_t cr3,
+uint64_t count_present_pages(AddressSpaceHandle address_space,
                              uint64_t base,
                              uint64_t length) {
     uint64_t count = 0;
     for (uint64_t offset = 0; offset < length; offset += kPageSize) {
         uint64_t phys = 0;
-        if (paging_resolve_cr3(cr3, base + offset, phys)) {
+        if (paging_resolve_in_address_space(address_space, base + offset, phys)) {
             ++count;
         }
     }
@@ -493,10 +494,10 @@ VmArea* split_area_locked(AddressSpaceState& state,
     tail->base = split;
     tail->length = area_end - split;
     tail->resident_pages =
-        count_present_pages(state.cr3, tail->base, tail->length);
+        count_present_pages(state.address_space, tail->base, tail->length);
     area.length = split - area.base;
     area.resident_pages =
-        count_present_pages(state.cr3, area.base, area.length);
+        count_present_pages(state.address_space, area.base, area.length);
     return tail;
 }
 
@@ -505,7 +506,7 @@ bool area_permissions_apply_to_future_faults(const VmArea& area) {
            area.kind == vm::MappingKind::FilePrivate;
 }
 
-bool set_area_range_flag(uint64_t cr3,
+bool set_area_range_flag(AddressSpaceHandle address_space,
                          uint64_t base,
                          uint64_t length,
                          uint64_t flag,
@@ -513,7 +514,7 @@ bool set_area_range_flag(uint64_t cr3,
     const uint64_t end = base + length;
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     if (state == nullptr || end < base) {
         return false;
     }
@@ -581,9 +582,9 @@ bool set_area_range_flag(uint64_t cr3,
     return true;
 }
 
-vm::Region reserve_private_region(uint64_t cr3, size_t length) {
+vm::Region reserve_private_region(AddressSpaceHandle address_space, size_t length) {
     vm::Region region{0, 0};
-    if (cr3 == 0 || length == 0) {
+    if (address_space == 0 || length == 0) {
         return region;
     }
     size_t padded = 0;
@@ -592,7 +593,7 @@ vm::Region reserve_private_region(uint64_t cr3, size_t length) {
     }
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, true);
+        find_address_space_state_locked(address_space, true);
     if (state == nullptr) {
         return region;
     }
@@ -637,10 +638,10 @@ vm::Region reserve_private_region(uint64_t cr3, size_t length) {
     return region;
 }
 
-vm::Stack reserve_private_stack(uint64_t cr3, size_t total) {
+vm::Stack reserve_private_stack(AddressSpaceHandle address_space, size_t total) {
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, true);
+        find_address_space_state_locked(address_space, true);
     if (state == nullptr) {
         return vm::Stack{0, 0, 0};
     }
@@ -657,8 +658,8 @@ vm::Stack reserve_private_stack(uint64_t cr3, size_t total) {
     return vm::Stack{base, top, total};
 }
 
-void cancel_private_region(uint64_t cr3, const vm::Region& region) {
-    if (cr3 == 0 || region.base == 0 || region.length == 0 ||
+void cancel_private_region(AddressSpaceHandle address_space, const vm::Region& region) {
+    if (address_space == 0 || region.base == 0 || region.length == 0 ||
         region.base > static_cast<uint64_t>(-1) - region.length) {
         return;
     }
@@ -666,7 +667,7 @@ void cancel_private_region(uint64_t cr3, const vm::Region& region) {
     const uint64_t reservation_end = region.base + region.length;
     AddressSpaceStateGuard guard;
     for (auto& state : g_address_space_states) {
-        if (!state.in_use || state.cr3 != cr3) {
+        if (!state.in_use || state.address_space != address_space) {
             continue;
         }
         // Reservations are monotonic. Rewind only when this is still the most
@@ -678,15 +679,15 @@ void cancel_private_region(uint64_t cr3, const vm::Region& region) {
     }
 }
 
-void cancel_private_stack(uint64_t cr3, const vm::Stack& stack) {
-    if (cr3 == 0 || stack.base == 0 || stack.top <= stack.base ||
+void cancel_private_stack(AddressSpaceHandle address_space, const vm::Stack& stack) {
+    if (address_space == 0 || stack.base == 0 || stack.top <= stack.base ||
         stack.length != stack.top - stack.base) {
         return;
     }
 
     AddressSpaceStateGuard guard;
     for (auto& state : g_address_space_states) {
-        if (!state.in_use || state.cr3 != cr3) {
+        if (!state.in_use || state.address_space != address_space) {
             continue;
         }
         // Stack reservations grow downward. As above, only reclaim the tip.
@@ -701,26 +702,26 @@ void cancel_private_stack(uint64_t cr3, const vm::Stack& stack) {
 
 namespace vm {
 
-Region map_user_code(uint64_t cr3,
+Region map_user_code(AddressSpaceHandle address_space,
                      const uint8_t* data,
                      size_t length,
                      uint64_t entry_offset, uint64_t& entry_point) {
     Region region{0, 0};
-    if (cr3 == 0 || data == nullptr || length == 0) {
+    if (address_space == 0 || data == nullptr || length == 0) {
         entry_point = 0;
         return region;
     }
-    region = reserve_private_region(cr3, length);
+    region = reserve_private_region(address_space, length);
     if (region.base == 0 || region.length == 0) {
         entry_point = 0;
         return Region{0, 0};
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        region.base,
                        region.length,
                        kMapExecute,
                        MappingKind::Image)) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         entry_point = 0;
         return Region{0, 0};
     }
@@ -730,22 +731,22 @@ Region map_user_code(uint64_t cr3,
     for (size_t i = 0; i < pages; ++i) {
         uint64_t phys = memory::alloc_user_page();
         if (phys == 0) {
-            rollback_user_pages(cr3, base, i);
-            (void)unregister_area(cr3, region.base, region.length);
-            cancel_private_region(cr3, region);
+            rollback_user_pages(address_space, base, i);
+            (void)unregister_area(address_space, region.base, region.length);
+            cancel_private_region(address_space, region);
             entry_point = 0;
             return Region{0, 0};
         }
         auto* page = static_cast<uint8_t*>(paging_phys_to_virt(phys));
         uint64_t virt = base + static_cast<uint64_t>(i) * kPageSize;
-        if (!paging_map_page_cr3(cr3,
+        if (!paging_map_page_in_address_space(address_space,
                                  virt,
                                  phys,
                                  PAGE_FLAG_USER | PAGE_FLAG_MANAGED)) {
             memory::free_user_page(phys);
-            rollback_user_pages(cr3, base, i);
-            (void)unregister_area(cr3, region.base, region.length);
-            cancel_private_region(cr3, region);
+            rollback_user_pages(address_space, base, i);
+            (void)unregister_area(address_space, region.base, region.length);
+            cancel_private_region(address_space, region);
             entry_point = 0;
             return Region{0, 0};
         }
@@ -762,7 +763,7 @@ Region map_user_code(uint64_t cr3,
     }
 
     uint64_t safe_offset = (entry_offset < length) ? entry_offset : 0;
-    (void)set_area_resident_pages(cr3,
+    (void)set_area_resident_pages(address_space,
                                   region.base,
                                   region.length,
                                   pages);
@@ -794,44 +795,44 @@ Region reserve_user_region(size_t length) {
     return region;
 }
 
-Region reserve_user_region(uint64_t cr3,
+Region reserve_user_region(AddressSpaceHandle address_space,
                            size_t length,
                            MappingKind kind) {
-    Region region = reserve_private_region(cr3, length);
+    Region region = reserve_private_region(address_space, length);
     if (region.base == 0 || region.length == 0) {
         return {};
     }
     if (kind != MappingKind::Shared && kind != MappingKind::Device) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         return {};
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        region.base,
                        region.length,
                        kMapWrite,
                        kind)) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         return {};
     }
     return region;
 }
 
-Region allocate_user_region(uint64_t cr3, size_t length) {
+Region allocate_user_region(AddressSpaceHandle address_space, size_t length) {
     Region region{0, 0};
-    if (cr3 == 0 || length == 0) {
+    if (address_space == 0 || length == 0) {
         return region;
     }
 
-    region = reserve_private_region(cr3, length);
+    region = reserve_private_region(address_space, length);
     if (region.base == 0 || region.length == 0) {
         return Region{0, 0};
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        region.base,
                        region.length,
                        kMapWrite,
                        MappingKind::Private)) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         return Region{0, 0};
     }
     uint64_t base = region.base;
@@ -840,39 +841,39 @@ Region allocate_user_region(uint64_t cr3, size_t length) {
     for (size_t i = 0; i < pages; ++i) {
         uint64_t phys = memory::alloc_user_page();
         if (phys == 0) {
-            rollback_user_pages(cr3, base, i);
-            (void)unregister_area(cr3, region.base, region.length);
-            cancel_private_region(cr3, region);
+            rollback_user_pages(address_space, base, i);
+            (void)unregister_area(address_space, region.base, region.length);
+            cancel_private_region(address_space, region);
             return Region{0, 0};
         }
         auto* page = static_cast<uint8_t*>(paging_phys_to_virt(phys));
         memset(page, 0, kPageSize);
         uint64_t virt = base + static_cast<uint64_t>(i) * kPageSize;
-        if (!paging_map_page_cr3(cr3,
+        if (!paging_map_page_in_address_space(address_space,
                                  virt,
                                  phys,
                                  PAGE_FLAG_WRITE | PAGE_FLAG_USER |
                                      PAGE_FLAG_MANAGED |
                                      PAGE_FLAG_NO_EXECUTE)) {
             memory::free_user_page(phys);
-            rollback_user_pages(cr3, base, i);
-            (void)unregister_area(cr3, region.base, region.length);
-            cancel_private_region(cr3, region);
+            rollback_user_pages(address_space, base, i);
+            (void)unregister_area(address_space, region.base, region.length);
+            cancel_private_region(address_space, region);
             return Region{0, 0};
         }
     }
 
-    (void)set_area_resident_pages(cr3,
+    (void)set_area_resident_pages(address_space,
                                   region.base,
                                   region.length,
                                   pages);
     return region;
 }
 
-Stack allocate_user_stack(uint64_t cr3, size_t length) {
-    if (cr3 == 0) {
+Stack allocate_user_stack(AddressSpaceHandle address_space, size_t length) {
+    if (address_space == 0) {
         log_message(LogLevel::Error,
-                    "VM: stack alloc failed (cr3=0)");
+                    "VM: stack alloc failed (address_space=0)");
         return Stack{0, 0, 0};
     }
     if (length == 0) {
@@ -895,7 +896,7 @@ Stack allocate_user_stack(uint64_t cr3, size_t length) {
         return Stack{0, 0, 0};
     }
     Stack reservation =
-        reserve_private_stack(cr3, capacity + kPageSize);
+        reserve_private_stack(address_space, capacity + kPageSize);
     if (reservation.base == 0) {
         log_message(LogLevel::Error,
                     "VM: stack alloc failed (state unavailable)");
@@ -909,14 +910,14 @@ Stack allocate_user_stack(uint64_t cr3, size_t length) {
         reservation.top,
         total,
     };
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        stack.base,
                        stack.length,
                        kMapWrite,
                        MappingKind::Stack,
                        reservation.base,
                        reservation.length)) {
-        cancel_private_stack(cr3, reservation);
+        cancel_private_stack(address_space, reservation);
         return Stack{0, 0, 0};
     }
 
@@ -927,59 +928,59 @@ Stack allocate_user_stack(uint64_t cr3, size_t length) {
                         "VM: stack alloc failed (page %zu/%zu)",
                         i + 1,
                         pages);
-            rollback_user_pages(cr3, stack.base, i);
-            (void)unregister_area(cr3, stack.base, stack.length);
-            cancel_private_stack(cr3, reservation);
+            rollback_user_pages(address_space, stack.base, i);
+            (void)unregister_area(address_space, stack.base, stack.length);
+            cancel_private_stack(address_space, reservation);
             return Stack{0, 0, 0};
         }
         auto* page = static_cast<uint8_t*>(paging_phys_to_virt(phys));
         uint64_t virt =
             stack.base + static_cast<uint64_t>(i) * kPageSize;
-        if (!paging_map_page_cr3(cr3,
+        if (!paging_map_page_in_address_space(address_space,
                                  virt,
                                  phys,
                                  PAGE_FLAG_WRITE | PAGE_FLAG_USER |
                                      PAGE_FLAG_MANAGED |
                                      PAGE_FLAG_NO_EXECUTE)) {
             memory::free_user_page(phys);
-            rollback_user_pages(cr3, stack.base, i);
-            (void)unregister_area(cr3, stack.base, stack.length);
-            cancel_private_stack(cr3, reservation);
+            rollback_user_pages(address_space, stack.base, i);
+            (void)unregister_area(address_space, stack.base, stack.length);
+            cancel_private_stack(address_space, reservation);
             return Stack{0, 0, 0};
         }
         memset(page, 0, kPageSize);
     }
 
-    (void)set_area_resident_pages(cr3,
+    (void)set_area_resident_pages(address_space,
                                   stack.base,
                                   stack.length,
                                   pages);
     return stack;
 }
 
-uint64_t map_anonymous(uint64_t cr3, size_t length, uint64_t flags) {
-    Region region = reserve_private_region(cr3, length);
+uint64_t map_anonymous(AddressSpaceHandle address_space, size_t length, uint64_t flags) {
+    Region region = reserve_private_region(address_space, length);
     if (region.base == 0 || region.length == 0) {
         return 0;
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        region.base,
                        region.length,
                        flags,
                        MappingKind::Anonymous)) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         return 0;
     }
     return region.base;
 }
 
-void release_address_space(uint64_t cr3) {
-    if (cr3 == 0) {
+void release_address_space(AddressSpaceHandle address_space) {
+    if (address_space == 0) {
         return;
     }
     AddressSpaceStateGuard guard;
     for (auto& state : g_address_space_states) {
-        if (!state.in_use || state.cr3 != cr3) {
+        if (!state.in_use || state.address_space != address_space) {
             continue;
         }
         for (auto& area : state.areas) {
@@ -991,10 +992,10 @@ void release_address_space(uint64_t cr3) {
                  offset += kPageSize) {
                 uint64_t phys = 0;
                 uint64_t page_flags = 0;
-                (void)paging_flags_cr3(cr3,
+                (void)paging_flags_in_address_space(address_space,
                                        area.base + offset,
                                        page_flags);
-                if (paging_unmap_page_cr3(cr3,
+                if (paging_unmap_page_in_address_space(address_space,
                                           area.base + offset,
                                           phys)) {
                     if ((page_flags & PAGE_FLAG_MANAGED) != 0) {
@@ -1006,7 +1007,7 @@ void release_address_space(uint64_t cr3) {
             }
         }
         state.in_use = false;
-        state.cr3 = 0;
+        state.address_space = 0;
         state.next_user_code = 0;
         state.next_user_stack = 0;
         for (auto& area : state.areas) {
@@ -1016,9 +1017,9 @@ void release_address_space(uint64_t cr3) {
     }
 }
 
-uint64_t map_at(uint64_t cr3, uint64_t addr_hint, size_t length, uint64_t flags) {
+uint64_t map_at(AddressSpaceHandle address_space, uint64_t addr_hint, size_t length, uint64_t flags) {
     if (addr_hint == 0) {
-        return map_anonymous(cr3, length, flags);
+        return map_anonymous(address_space, length, flags);
     }
     if ((addr_hint & kPageMask) != 0) {
         return 0;
@@ -1030,11 +1031,11 @@ uint64_t map_at(uint64_t cr3, uint64_t addr_hint, size_t length, uint64_t flags)
     }
     for (uint64_t offset = 0; offset < total; offset += kPageSize) {
         uint64_t phys = 0;
-        if (paging_resolve_cr3(cr3, addr_hint + offset, phys)) {
+        if (paging_resolve_in_address_space(address_space, addr_hint + offset, phys)) {
             return 0;
         }
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        addr_hint,
                        total,
                        flags,
@@ -1044,13 +1045,13 @@ uint64_t map_at(uint64_t cr3, uint64_t addr_hint, size_t length, uint64_t flags)
     return addr_hint;
 }
 
-uint64_t map_file_private(uint64_t cr3,
+uint64_t map_file_private(AddressSpaceHandle address_space,
                           const char* cache_key,
                           vfs::FileHandle& file,
                           uint64_t file_offset,
                           size_t length,
                           uint64_t flags) {
-    if (cr3 == 0 || cache_key == nullptr || cache_key[0] == '\0' ||
+    if (address_space == 0 || cache_key == nullptr || cache_key[0] == '\0' ||
         length == 0 || (file_offset & kPageMask) != 0 ||
         file_offset >= file.size) {
         return 0;
@@ -1059,16 +1060,16 @@ uint64_t map_file_private(uint64_t cr3,
     if (static_cast<uint64_t>(length) > available) {
         length = static_cast<size_t>(available);
     }
-    Region region = reserve_private_region(cr3, length);
+    Region region = reserve_private_region(address_space, length);
     if (region.base == 0 || region.length == 0) {
         return 0;
     }
-    if (!register_area(cr3,
+    if (!register_area(address_space,
                        region.base,
                        region.length,
                        flags,
                        MappingKind::FilePrivate)) {
-        cancel_private_region(cr3, region);
+        cancel_private_region(address_space, region);
         return 0;
     }
 
@@ -1085,7 +1086,7 @@ uint64_t map_file_private(uint64_t cr3,
                                               file,
                                               page_file_offset,
                                               phys) ||
-            !paging_map_page_cr3(cr3,
+            !paging_map_page_in_address_space(address_space,
                                  region.base +
                                      static_cast<uint64_t>(i) * kPageSize,
                                  phys,
@@ -1095,28 +1096,28 @@ uint64_t map_file_private(uint64_t cr3,
             }
             for (size_t rollback = 0; rollback < i; ++rollback) {
                 uint64_t rollback_phys = 0;
-                if (paging_unmap_page_cr3(
-                        cr3,
+                if (paging_unmap_page_in_address_space(
+                        address_space,
                         region.base +
                             static_cast<uint64_t>(rollback) * kPageSize,
                         rollback_phys)) {
                     page_cache::release_private_page(rollback_phys);
                 }
             }
-            (void)unregister_area(cr3, region.base, region.length);
-            cancel_private_region(cr3, region);
+            (void)unregister_area(address_space, region.base, region.length);
+            cancel_private_region(address_space, region);
             return 0;
         }
     }
-    (void)set_area_resident_pages(cr3,
+    (void)set_area_resident_pages(address_space,
                                   region.base,
                                   region.length,
                                   page_count);
     return region.base;
 }
 
-bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
-    if (cr3 == 0 || addr == 0 || length == 0) {
+bool unmap_region(AddressSpaceHandle address_space, uint64_t addr, size_t length) {
+    if (address_space == 0 || addr == 0 || length == 0) {
         return false;
     }
     if ((addr & kPageMask) != 0) {
@@ -1133,7 +1134,7 @@ bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
     {
         AddressSpaceStateGuard guard;
         AddressSpaceState* state =
-            find_address_space_state_locked(cr3, false);
+            find_address_space_state_locked(address_space, false);
         VmArea* area = state != nullptr ? find_area_locked(*state, addr)
                                        : nullptr;
         if (area == nullptr ||
@@ -1147,10 +1148,10 @@ bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
         for (uint64_t offset = 0; offset < total; offset += kPageSize) {
             uint64_t phys = 0;
             uint64_t page_flags = 0;
-            if (!paging_resolve_cr3(cr3, addr + offset, phys)) {
+            if (!paging_resolve_in_address_space(address_space, addr + offset, phys)) {
                 continue;
             }
-            if (!paging_flags_cr3(cr3, addr + offset, page_flags) ||
+            if (!paging_flags_in_address_space(address_space, addr + offset, page_flags) ||
                 (area->kind == MappingKind::Anonymous &&
                  (page_flags & PAGE_FLAG_MANAGED) == 0) ||
                 (area->kind == MappingKind::FilePrivate &&
@@ -1166,13 +1167,13 @@ bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
         const uint64_t original_base = area->base;
         const uint64_t head_pages =
             addr > original_base
-                ? count_present_pages(cr3,
+                ? count_present_pages(address_space,
                                       original_base,
                                       addr - original_base)
                 : 0;
         const uint64_t tail_pages =
             unmap_end < area_end
-                ? count_present_pages(cr3,
+                ? count_present_pages(address_space,
                                       unmap_end,
                                       area_end - unmap_end)
                 : 0;
@@ -1203,11 +1204,11 @@ bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
         for (uint64_t offset = 0; offset < total; offset += kPageSize) {
             uint64_t phys = 0;
             uint64_t page_flags = 0;
-            if (!paging_resolve_cr3(cr3, addr + offset, phys)) {
+            if (!paging_resolve_in_address_space(address_space, addr + offset, phys)) {
                 continue;
             }
-            (void)paging_flags_cr3(cr3, addr + offset, page_flags);
-            if (paging_unmap_page_cr3(cr3, addr + offset, phys)) {
+            (void)paging_flags_in_address_space(address_space, addr + offset, page_flags);
+            if (paging_unmap_page_in_address_space(address_space, addr + offset, phys)) {
                 if (kind == MappingKind::FilePrivate) {
                     if ((page_flags & PAGE_FLAG_MANAGED) != 0) {
                         memory::free_user_page(phys);
@@ -1223,17 +1224,17 @@ bool unmap_region(uint64_t cr3, uint64_t addr, size_t length) {
     return true;
 }
 
-bool handle_page_fault(uint64_t cr3,
+bool handle_page_fault(AddressSpaceHandle address_space,
                        uint64_t address,
                        bool write,
                        bool execute,
                        Stack* current_stack,
                        uint64_t stack_pointer,
                        size_t max_stack_length) {
-    if (cr3 == 0 || !is_user_range(address, 1)) {
+    if (address_space == 0 || !is_user_range(address, 1)) {
         return false;
     }
-    if (resolve_managed_fault(cr3, address, write, execute)) {
+    if (resolve_managed_fault(address_space, address, write, execute)) {
         return true;
     }
     if (current_stack == nullptr) {
@@ -1241,7 +1242,7 @@ bool handle_page_fault(uint64_t cr3,
     }
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     return state != nullptr &&
            grow_stack_locked(*state,
                              address,
@@ -1252,11 +1253,11 @@ bool handle_page_fault(uint64_t cr3,
                              max_stack_length);
 }
 
-bool set_user_region_writable(uint64_t cr3,
+bool set_user_region_writable(AddressSpaceHandle address_space,
                               uint64_t addr,
                               size_t length,
                               bool writable) {
-    if (cr3 == 0 || addr == 0 || length == 0) {
+    if (address_space == 0 || addr == 0 || length == 0) {
         return false;
     }
 
@@ -1269,7 +1270,7 @@ bool set_user_region_writable(uint64_t cr3,
         return false;
     }
 
-    if (!set_area_range_flag(cr3,
+    if (!set_area_range_flag(address_space,
                              base,
                              end - base,
                              kMapWrite,
@@ -1277,17 +1278,17 @@ bool set_user_region_writable(uint64_t cr3,
         return false;
     }
 
-    bool defer_flush = !paging_address_space_has_run(cr3);
+    bool defer_flush = !paging_address_space_has_run(address_space);
     for (uint64_t virt = base; virt < end; virt += kPageSize) {
         uint64_t ignored_phys = 0;
-        if (!paging_resolve_cr3(cr3, virt, ignored_phys)) {
+        if (!paging_resolve_in_address_space(address_space, virt, ignored_phys)) {
             continue;
         }
         bool updated = defer_flush
-                           ? paging_set_writable_cr3_deferred(cr3,
+                           ? paging_set_writable_in_address_space_deferred(address_space,
                                                               virt,
                                                               writable)
-                           : paging_set_writable_cr3(cr3, virt, writable);
+                           : paging_set_writable_in_address_space(address_space, virt, writable);
         if (!updated) {
             return false;
         }
@@ -1296,11 +1297,11 @@ bool set_user_region_writable(uint64_t cr3,
     return true;
 }
 
-bool set_user_region_executable(uint64_t cr3,
+bool set_user_region_executable(AddressSpaceHandle address_space,
                                 uint64_t addr,
                                 size_t length,
                                 bool executable) {
-    if (cr3 == 0 || addr == 0 || length == 0) {
+    if (address_space == 0 || addr == 0 || length == 0) {
         return false;
     }
 
@@ -1313,7 +1314,7 @@ bool set_user_region_executable(uint64_t cr3,
         return false;
     }
 
-    if (!set_area_range_flag(cr3,
+    if (!set_area_range_flag(address_space,
                              base,
                              end - base,
                              kMapExecute,
@@ -1321,17 +1322,17 @@ bool set_user_region_executable(uint64_t cr3,
         return false;
     }
 
-    bool defer_flush = !paging_address_space_has_run(cr3);
+    bool defer_flush = !paging_address_space_has_run(address_space);
     for (uint64_t virt = base; virt < end; virt += kPageSize) {
         uint64_t ignored_phys = 0;
-        if (!paging_resolve_cr3(cr3, virt, ignored_phys)) {
+        if (!paging_resolve_in_address_space(address_space, virt, ignored_phys)) {
             continue;
         }
         bool updated = defer_flush
-                           ? paging_set_executable_cr3_deferred(cr3,
+                           ? paging_set_executable_in_address_space_deferred(address_space,
                                                                 virt,
                                                                 executable)
-                           : paging_set_executable_cr3(cr3,
+                           : paging_set_executable_in_address_space(address_space,
                                                        virt,
                                                        executable);
         if (!updated) {
@@ -1341,20 +1342,20 @@ bool set_user_region_executable(uint64_t cr3,
     return true;
 }
 
-void release_user_region(uint64_t cr3, const Region& region) {
+void release_user_region(AddressSpaceHandle address_space, const Region& region) {
     if (region.base == 0 || region.length == 0) {
         return;
     }
     uint64_t base = align_down(region.base, kPageSize);
     uint64_t limit = align_up(region.length, kPageSize);
     MappingKind kind = MappingKind::Private;
-    (void)unregister_area(cr3, base, limit, &kind);
+    (void)unregister_area(address_space, base, limit, &kind);
     for (uint64_t offset = 0; offset < limit; offset += kPageSize) {
         uint64_t virt = base + offset;
         uint64_t phys = 0;
         uint64_t page_flags = 0;
-        (void)paging_flags_cr3(cr3, virt, page_flags);
-        if (!paging_unmap_page_cr3(cr3, virt, phys)) {
+        (void)paging_flags_in_address_space(address_space, virt, page_flags);
+        if (!paging_unmap_page_in_address_space(address_space, virt, phys)) {
             continue;
         }
         if (kind == MappingKind::FilePrivate &&
@@ -1366,23 +1367,23 @@ void release_user_region(uint64_t cr3, const Region& region) {
     }
 }
 
-void release_external_region(uint64_t cr3, const Region& region) {
-    if (cr3 == 0 || region.base == 0 || region.length == 0) {
+void release_external_region(AddressSpaceHandle address_space, const Region& region) {
+    if (address_space == 0 || region.base == 0 || region.length == 0) {
         return;
     }
     uint64_t base = align_down(region.base, kPageSize);
     uint64_t length = align_up(region.length, kPageSize);
-    (void)unregister_area(cr3, base, length);
+    (void)unregister_area(address_space, base, length);
 }
 
-bool mark_region_resident(uint64_t cr3,
+bool mark_region_resident(AddressSpaceHandle address_space,
                           const Region& region,
                           size_t page_count) {
     if (region.base == 0 || region.length == 0 ||
         page_count > region.length / kPageSize) {
         return false;
     }
-    return set_area_resident_pages(cr3,
+    return set_area_resident_pages(address_space,
                                    region.base,
                                    region.length,
                                    page_count);
@@ -1403,14 +1404,14 @@ bool is_user_range(uint64_t address, uint64_t length) {
     return true;
 }
 
-bool validate_user_buffer(uint64_t cr3,
+bool validate_user_buffer(AddressSpaceHandle address_space,
                           uint64_t address,
                           size_t length,
                           bool writable) {
     if (length == 0) {
         return true;
     }
-    if (cr3 == 0 || address == 0 ||
+    if (address_space == 0 || address == 0 ||
         !is_user_range(address, static_cast<uint64_t>(length))) {
         return false;
     }
@@ -1420,18 +1421,18 @@ bool validate_user_buffer(uint64_t cr3,
     while (remaining != 0) {
         uint64_t phys = 0;
         uint64_t flags = 0;
-        if (!paging_resolve_cr3(cr3, current, phys) &&
-            !resolve_managed_fault(cr3, current, writable, false)) {
+        if (!paging_resolve_in_address_space(address_space, current, phys) &&
+            !resolve_managed_fault(address_space, current, writable, false)) {
             return false;
         }
         if (writable &&
-            paging_flags_cr3(cr3, current, flags) &&
+            paging_flags_in_address_space(address_space, current, flags) &&
             (flags & PAGE_FLAG_WRITE) == 0 &&
-            !resolve_managed_fault(cr3, current, true, false)) {
+            !resolve_managed_fault(address_space, current, true, false)) {
             return false;
         }
-        if (!paging_resolve_cr3(cr3, current, phys) ||
-            !paging_flags_cr3(cr3, current, flags) ||
+        if (!paging_resolve_in_address_space(address_space, current, phys) ||
+            !paging_flags_in_address_space(address_space, current, flags) ||
             (flags & PAGE_FLAG_USER) == 0 ||
             (writable && (flags & PAGE_FLAG_WRITE) == 0)) {
             return false;
@@ -1445,7 +1446,7 @@ bool validate_user_buffer(uint64_t cr3,
     return true;
 }
 
-bool copy_user_string(uint64_t cr3,
+bool copy_user_string(AddressSpaceHandle address_space,
                       const char* user,
                       char* dest,
                       size_t dest_size) {
@@ -1459,7 +1460,7 @@ bool copy_user_string(uint64_t cr3,
     size_t idx = 0;
     while (idx + 1 < dest_size) {
         uint64_t addr = reinterpret_cast<uint64_t>(user + idx);
-        if (!copy_from_user(cr3, &dest[idx], addr, 1)) {
+        if (!copy_from_user(address_space, &dest[idx], addr, 1)) {
             dest[0] = '\0';
             return false;
         }
@@ -1472,14 +1473,14 @@ bool copy_user_string(uint64_t cr3,
     return false;
 }
 
-bool copy_to_user(uint64_t cr3,
+bool copy_to_user(AddressSpaceHandle address_space,
                   uint64_t dest,
                   const void* src,
                   size_t length) {
     if (length == 0) {
         return true;
     }
-    if (cr3 == 0 || src == nullptr || dest == 0) {
+    if (address_space == 0 || src == nullptr || dest == 0) {
         return false;
     }
     if (!is_user_range(dest, static_cast<uint64_t>(length))) {
@@ -1490,21 +1491,21 @@ bool copy_to_user(uint64_t cr3,
     while (offset < length) {
         uint64_t dest_addr = dest + offset;
         uint64_t phys = 0;
-        if (!paging_resolve_cr3(cr3, dest_addr, phys) &&
-            !resolve_managed_fault(cr3, dest_addr, true, false)) {
+        if (!paging_resolve_in_address_space(address_space, dest_addr, phys) &&
+            !resolve_managed_fault(address_space, dest_addr, true, false)) {
             return false;
         }
         uint64_t initial_flags = 0;
-        if (paging_flags_cr3(cr3, dest_addr, initial_flags) &&
+        if (paging_flags_in_address_space(address_space, dest_addr, initial_flags) &&
             (initial_flags & PAGE_FLAG_WRITE) == 0 &&
-            !resolve_managed_fault(cr3, dest_addr, true, false)) {
+            !resolve_managed_fault(address_space, dest_addr, true, false)) {
             return false;
         }
-        if (!paging_resolve_cr3(cr3, dest_addr, phys)) {
+        if (!paging_resolve_in_address_space(address_space, dest_addr, phys)) {
             return false;
         }
         uint64_t page_flags = 0;
-        if (!paging_flags_cr3(cr3, dest_addr, page_flags) ||
+        if (!paging_flags_in_address_space(address_space, dest_addr, page_flags) ||
             (page_flags & PAGE_FLAG_USER) == 0 ||
             (page_flags & PAGE_FLAG_WRITE) == 0) {
             return false;
@@ -1521,14 +1522,14 @@ bool copy_to_user(uint64_t cr3,
     return true;
 }
 
-bool copy_from_user(uint64_t cr3,
+bool copy_from_user(AddressSpaceHandle address_space,
                     void* dest,
                     uint64_t src,
                     size_t length) {
     if (length == 0) {
         return true;
     }
-    if (cr3 == 0 || dest == nullptr || src == 0) {
+    if (address_space == 0 || dest == nullptr || src == 0) {
         return false;
     }
     if (!is_user_range(src, static_cast<uint64_t>(length))) {
@@ -1539,15 +1540,15 @@ bool copy_from_user(uint64_t cr3,
     while (offset < length) {
         uint64_t src_addr = src + offset;
         uint64_t phys = 0;
-        if (!paging_resolve_cr3(cr3, src_addr, phys) &&
-            !resolve_managed_fault(cr3, src_addr, false, false)) {
+        if (!paging_resolve_in_address_space(address_space, src_addr, phys) &&
+            !resolve_managed_fault(address_space, src_addr, false, false)) {
             return false;
         }
-        if (!paging_resolve_cr3(cr3, src_addr, phys)) {
+        if (!paging_resolve_in_address_space(address_space, src_addr, phys)) {
             return false;
         }
         uint64_t page_flags = 0;
-        if (!paging_flags_cr3(cr3, src_addr, page_flags) ||
+        if (!paging_flags_in_address_space(address_space, src_addr, page_flags) ||
             (page_flags & PAGE_FLAG_USER) == 0) {
             return false;
         }
@@ -1563,14 +1564,14 @@ bool copy_from_user(uint64_t cr3,
     return true;
 }
 
-bool fill_user(uint64_t cr3,
+bool fill_user(AddressSpaceHandle address_space,
                uint64_t dest,
                uint8_t value,
                size_t length) {
     if (length == 0) {
         return true;
     }
-    if (cr3 == 0 || dest == 0) {
+    if (address_space == 0 || dest == 0) {
         return false;
     }
     if (!is_user_range(dest, static_cast<uint64_t>(length))) {
@@ -1580,21 +1581,21 @@ bool fill_user(uint64_t cr3,
     while (offset < length) {
         uint64_t dest_addr = dest + offset;
         uint64_t phys = 0;
-        if (!paging_resolve_cr3(cr3, dest_addr, phys) &&
-            !resolve_managed_fault(cr3, dest_addr, true, false)) {
+        if (!paging_resolve_in_address_space(address_space, dest_addr, phys) &&
+            !resolve_managed_fault(address_space, dest_addr, true, false)) {
             return false;
         }
         uint64_t initial_flags = 0;
-        if (paging_flags_cr3(cr3, dest_addr, initial_flags) &&
+        if (paging_flags_in_address_space(address_space, dest_addr, initial_flags) &&
             (initial_flags & PAGE_FLAG_WRITE) == 0 &&
-            !resolve_managed_fault(cr3, dest_addr, true, false)) {
+            !resolve_managed_fault(address_space, dest_addr, true, false)) {
             return false;
         }
-        if (!paging_resolve_cr3(cr3, dest_addr, phys)) {
+        if (!paging_resolve_in_address_space(address_space, dest_addr, phys)) {
             return false;
         }
         uint64_t page_flags = 0;
-        if (!paging_flags_cr3(cr3, dest_addr, page_flags) ||
+        if (!paging_flags_in_address_space(address_space, dest_addr, page_flags) ||
             (page_flags & PAGE_FLAG_USER) == 0 ||
             (page_flags & PAGE_FLAG_WRITE) == 0) {
             return false;
@@ -1611,14 +1612,14 @@ bool fill_user(uint64_t cr3,
     return true;
 }
 
-bool copy_from_user_present(uint64_t cr3,
+bool copy_from_user_present(AddressSpaceHandle address_space,
                             void* dest,
                             uint64_t src,
                             size_t length) {
     if (length == 0) {
         return true;
     }
-    if (cr3 == 0 || dest == nullptr || src == 0 ||
+    if (address_space == 0 || dest == nullptr || src == 0 ||
         !is_user_range(src, static_cast<uint64_t>(length))) {
         return false;
     }
@@ -1628,8 +1629,8 @@ bool copy_from_user_present(uint64_t cr3,
         const uint64_t address = src + offset;
         uint64_t phys = 0;
         uint64_t flags = 0;
-        if (!paging_resolve_cr3(cr3, address, phys) ||
-            !paging_flags_cr3(cr3, address, flags) ||
+        if (!paging_resolve_in_address_space(address_space, address, phys) ||
+            !paging_flags_in_address_space(address_space, address, flags) ||
             (flags & PAGE_FLAG_USER) == 0) {
             return false;
         }
@@ -1647,14 +1648,14 @@ bool copy_from_user_present(uint64_t cr3,
     return true;
 }
 
-Usage usage(uint64_t cr3) {
+Usage usage(AddressSpaceHandle address_space) {
     Usage result{};
-    if (cr3 == 0) {
+    if (address_space == 0) {
         return result;
     }
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     if (state == nullptr) {
         return result;
     }
@@ -1674,13 +1675,13 @@ Usage usage(uint64_t cr3) {
     return result;
 }
 
-size_t snapshot_areas(uint64_t cr3, AreaInfo* out, size_t max_areas) {
-    if (cr3 == 0 || out == nullptr || max_areas == 0) {
+size_t snapshot_areas(AddressSpaceHandle address_space, AreaInfo* out, size_t max_areas) {
+    if (address_space == 0 || out == nullptr || max_areas == 0) {
         return 0;
     }
     AddressSpaceStateGuard guard;
     AddressSpaceState* state =
-        find_address_space_state_locked(cr3, false);
+        find_address_space_state_locked(address_space, false);
     if (state == nullptr) {
         return 0;
     }

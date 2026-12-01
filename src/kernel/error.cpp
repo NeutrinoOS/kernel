@@ -2,26 +2,11 @@
 
 #include "drivers/console/console.hpp"
 #include "drivers/serial/serial.hpp"
+#include "platform/cpu.hpp"
 
 namespace {
 constexpr uint32_t kErrorBackground = 0xFF941616;
 constexpr uint32_t kErrorForeground = 0xFFFFFFFF;
-
-struct ControlRegisters {
-    uint64_t cr0;
-    uint64_t cr2;
-    uint64_t cr3;
-    uint64_t cr4;
-};
-
-ControlRegisters read_control_registers() {
-    ControlRegisters regs{};
-    asm volatile("mov %%cr0, %0" : "=r"(regs.cr0));
-    asm volatile("mov %%cr2, %0" : "=r"(regs.cr2));
-    asm volatile("mov %%cr3, %0" : "=r"(regs.cr3));
-    asm volatile("mov %%cr4, %0" : "=r"(regs.cr4));
-    return regs;
-}
 
 void print_registers(const InterruptFrame* regs) {
     if (regs == nullptr) {
@@ -35,44 +20,36 @@ void print_registers(const InterruptFrame* regs) {
         return;
     }
 
-    auto cr = read_control_registers();
+    const auto frame = interrupt_context::diagnostic(*regs);
+    const auto diagnostic = platform::cpu::diagnostic_registers();
 
     kconsole->printf("Register dump:\n");
-    kconsole->printf("INT=%016x     ERR=%016x     CR2=%016x\n",
-                     static_cast<unsigned int>(regs->exception),
-                     static_cast<unsigned long long>(regs->error_code),
-                     static_cast<unsigned long long>(cr.cr2));
-    kconsole->printf("RAX=%016x     RBX=%016x     RCX=%016x\n",
-                     static_cast<unsigned long long>(regs->rax),
-                     static_cast<unsigned long long>(regs->rbx),
-                     static_cast<unsigned long long>(regs->rcx));
-    kconsole->printf("RDX=%016x     RSI=%016x     RDI=%016x\n",
-                     static_cast<unsigned long long>(regs->rdx),
-                     static_cast<unsigned long long>(regs->rsi),
-                     static_cast<unsigned long long>(regs->rdi));
-    kconsole->printf("R8 =%016x     R9 =%016x     R10=%016x\n",
-                     static_cast<unsigned long long>(regs->r8),
-                     static_cast<unsigned long long>(regs->r9),
-                     static_cast<unsigned long long>(regs->r10));
-    kconsole->printf("R11=%016x     R12=%016x     R13=%016x\n",
-                     static_cast<unsigned long long>(regs->r11),
-                     static_cast<unsigned long long>(regs->r12),
-                     static_cast<unsigned long long>(regs->r13));
-    kconsole->printf("R14=%016x     R15=%016x     RBP=%016x\n",
-                     static_cast<unsigned long long>(regs->r14),
-                     static_cast<unsigned long long>(regs->r15),
-                     static_cast<unsigned long long>(regs->rbp));
-    kconsole->printf("RIP=%016x     RSP=%016x  RFLAGS=%016x\n",
-                     static_cast<unsigned long long>(regs->rip),
-                     static_cast<unsigned long long>(regs->rsp),
-                     static_cast<unsigned long long>(regs->rflags));
-    kconsole->printf("CS=%016x      SS=%016x\n",
-                     static_cast<unsigned int>(regs->cs),
-                     static_cast<unsigned int>(regs->ss));
-    kconsole->printf("CR0=%016x     CR3=%016x     CR4=%016x\n",
-                     static_cast<unsigned long long>(cr.cr0),
-                     static_cast<unsigned long long>(cr.cr3),
-                     static_cast<unsigned long long>(cr.cr4));
+    kconsole->printf("INT=%016x     ERR=%016x     FAULT=%016x\n",
+                     static_cast<unsigned long long>(frame.vector),
+                     static_cast<unsigned long long>(frame.error),
+                     static_cast<unsigned long long>(diagnostic.fault_address));
+    for (size_t index = 0; index < frame.general_count; index += 3) {
+        kconsole->printf("G%u=%016x",
+                         static_cast<unsigned int>(index),
+                         static_cast<unsigned long long>(frame.general[index]));
+        for (size_t column = 1;
+             column < 3 && index + column < frame.general_count;
+             ++column) {
+            kconsole->printf("     G%u=%016x",
+                             static_cast<unsigned int>(index + column),
+                             static_cast<unsigned long long>(
+                                 frame.general[index + column]));
+        }
+        kconsole->putc('\n');
+    }
+    kconsole->printf("IP=%016x      SP=%016x      STATE=%016x\n",
+                     static_cast<unsigned long long>(frame.instruction_pointer),
+                     static_cast<unsigned long long>(frame.stack_pointer),
+                     static_cast<unsigned long long>(frame.state));
+    kconsole->printf("CTRL0=%016x   ASID=%016x    CTRL1=%016x\n",
+                     static_cast<unsigned long long>(diagnostic.control0),
+                     static_cast<unsigned long long>(diagnostic.address_space),
+                     static_cast<unsigned long long>(diagnostic.control1));
 }
 
 void prepare_screen(const char* main_message, const char* info_message) {
@@ -137,9 +114,7 @@ void print_assertion_to_serial(const char* expression,
 }
 
 [[noreturn]] void halt() {
-    while (true) {
-        asm volatile("cli; hlt");
-    }
+    platform::cpu::halt();
 }
 }  // namespace
 
@@ -151,7 +126,7 @@ namespace error_screen {
     const char* main_message = primary ? primary : "";
     const char* info_message = secondary ? secondary : "";
 
-    asm volatile("cli" ::: "memory");
+    (void)platform::cpu::disable_interrupts();
     prepare_screen(main_message, info_message);
     if (kconsole != nullptr) {
         kconsole->putc('\n');
@@ -168,7 +143,7 @@ extern "C" [[noreturn]] void kernel_assertion_failed(const char* expression,
                                                      const char* file,
                                                      uint32_t line,
                                                      const char* function) {
-    asm volatile("cli" ::: "memory");
+    (void)platform::cpu::disable_interrupts();
     print_assertion_to_serial(expression, message, file, line, function);
     prepare_screen("FAILED_KERNEL_ASSERTION", nullptr);
     if (kconsole != nullptr) {

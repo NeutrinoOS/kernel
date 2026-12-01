@@ -1,6 +1,6 @@
 #include "page_cache.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "fs/vfs.hpp"
 #include "kernel/error.hpp"
 #include "kernel/memory/physical_allocator.hpp"

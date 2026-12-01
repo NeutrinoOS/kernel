@@ -45,7 +45,7 @@ private:
 
 void lock_file_io_bounce() {
     while (__atomic_test_and_set(&g_file_io_bounce_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -144,7 +144,7 @@ bool copy_path(process::Task& proc,
     }
 
     char temp[path_util::kMaxPathLength];
-    if (!vm::copy_user_string(proc.cr3,
+    if (!vm::copy_user_string(proc.address_space,
                               user_path,
                               temp,
                               sizeof(temp)) ||
@@ -167,7 +167,7 @@ bool build_child_path(process::Task& proc,
         return false;
     }
     char local_name[path_util::kMaxPathLength];
-    if (!vm::copy_user_string(proc.cr3,
+    if (!vm::copy_user_string(proc.address_space,
                               name,
                               local_name,
                               sizeof(local_name)) ||
@@ -545,7 +545,7 @@ int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
             unlock_file_io_bounce();
             break;
         }
-        if (!vm::copy_to_user(proc.cr3,
+        if (!vm::copy_to_user(proc.address_space,
                               user_addr + total_read,
                               g_file_io_bounce,
                               out_size)) {
@@ -593,7 +593,7 @@ int64_t read_file_at(process::Task& proc, uint32_t handle,
                                  g_file_io_bounce,
                                  chunk,
                                  out_size) &&
-                  vm::copy_to_user(proc.cr3,
+                  vm::copy_to_user(proc.address_space,
                                    user_addr + total_read,
                                    g_file_io_bounce,
                                    out_size);
@@ -645,7 +645,7 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
         }
 
         lock_file_io_bounce();
-        if (!vm::copy_from_user(proc.cr3,
+        if (!vm::copy_from_user(proc.address_space,
                                 g_file_io_bounce,
                                 user_addr + total_written,
                                 chunk)) {
@@ -759,7 +759,7 @@ uint64_t map_file_private(process::Task& proc,
     if (entry == nullptr || entry->path[0] == '\0') {
         return 0;
     }
-    return vm::map_file_private(proc.cr3,
+    return vm::map_file_private(proc.address_space,
                                 entry->path,
                                 entry->handle,
                                 file_offset,
@@ -1126,7 +1126,7 @@ int64_t read_directory(process::Task& proc, uint32_t handle,
         return 0;
     }
 
-    if (!vm::copy_to_user(proc.cr3, user_addr, &result, sizeof(vfs::DirEntry))) {
+    if (!vm::copy_to_user(proc.address_space, user_addr, &result, sizeof(vfs::DirEntry))) {
         return -1;
     }
     return 1;
@@ -1153,7 +1153,7 @@ int64_t get_acl(process::Task& proc,
                       entries,
                       static_cast<size_t>(max_entries),
                       count) ||
-        !vm::copy_to_user(proc.cr3,
+        !vm::copy_to_user(proc.address_space,
                           user_entries,
                           entries,
                           count * sizeof(vfs::AclEntry))) {
@@ -1202,7 +1202,7 @@ bool set_acl(process::Task& proc,
     }
     vfs::AclEntry entries[vfs::kMaxAclEntries]{};
     if (entry_count != 0 &&
-        !vm::copy_from_user(proc.cr3,
+        !vm::copy_from_user(proc.address_space,
                             entries,
                             user_entries,
                             static_cast<size_t>(entry_count) *

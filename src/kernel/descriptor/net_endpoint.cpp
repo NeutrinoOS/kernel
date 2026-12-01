@@ -74,7 +74,7 @@ inline size_t min_size(size_t a, size_t b) {
 uint64_t lock_endpoint(NetEndpoint& endpoint) {
     uint64_t flags = sync::disable_interrupts();
     while (__atomic_test_and_set(&endpoint.lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
     return flags;
 }
@@ -101,7 +101,7 @@ bool lock_handle_endpoint(EndpointHandle* handle,
 
     NetEndpoint* endpoint = handle->endpoint;
     while (__atomic_test_and_set(&endpoint->lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
     g_endpoint_pool_lock.unlock();
     out_endpoint = endpoint;
@@ -279,7 +279,7 @@ int64_t ring_copy_out_to_user(Ring& ring,
                               process::Task& proc,
                               uint64_t user_address,
                               size_t max_bytes) {
-    if (user_address == 0 || proc.cr3 == 0) {
+    if (user_address == 0 || proc.address_space == 0) {
         return -1;
     }
     size_t copied = 0;
@@ -287,7 +287,7 @@ int64_t ring_copy_out_to_user(Ring& ring,
         size_t chunk = min_size(
             min_size(max_bytes - copied, ring.count),
             kEndpointBufferSize - ring.head);
-        if (!vm::copy_to_user(proc.cr3,
+        if (!vm::copy_to_user(proc.address_space,
                               user_address + copied,
                               ring.buffer + ring.head,
                               chunk)) {
@@ -304,7 +304,7 @@ int64_t ring_copy_in_from_user(Ring& ring,
                                process::Task& proc,
                                uint64_t user_address,
                                size_t max_bytes) {
-    if (user_address == 0 || proc.cr3 == 0) {
+    if (user_address == 0 || proc.address_space == 0) {
         return -1;
     }
     size_t copied = 0;
@@ -313,7 +313,7 @@ int64_t ring_copy_in_from_user(Ring& ring,
         size_t chunk = min_size(
             min_size(max_bytes - copied, space),
             kEndpointBufferSize - ring.tail);
-        if (!vm::copy_from_user(proc.cr3,
+        if (!vm::copy_from_user(proc.address_space,
                                 ring.buffer + ring.tail,
                                 user_address + copied,
                                 chunk)) {

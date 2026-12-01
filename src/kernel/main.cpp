@@ -15,21 +15,18 @@
 #include "../drivers/pci/pci.hpp"
 #include "../drivers/sensors/acpi_thermal.hpp"
 #include "../drivers/sensors/it87.hpp"
-#include "../drivers/timer/pit.hpp"
+#include "platform/timer.hpp"
 #include "../fs/vfs.hpp"
 #include "../net/network.hpp"
-#include "arch/x86_64/gdt.hpp"
-#include "arch/x86_64/cpu_features.hpp"
-#include "arch/x86_64/idt.hpp"
-#include "arch/x86_64/io.hpp"
-#include "arch/x86_64/lapic.hpp"
-#include "arch/x86_64/memory/paging.hpp"
-#include "arch/x86_64/mtrr.hpp"
-#include "arch/x86_64/pat.hpp"
-#include "arch/x86_64/percpu.hpp"
-#include "arch/x86_64/smp.hpp"
-#include "arch/x86_64/syscall.hpp"
-#include "arch/x86_64/tss.hpp"
+#include "platform/features.hpp"
+#include "platform/interrupts.hpp"
+#include "platform/interrupt_controller.hpp"
+#include "platform/hardware.hpp"
+#include "platform/memory.hpp"
+#include "platform/cache.hpp"
+#include "platform/percpu.hpp"
+#include "platform/multiprocessing.hpp"
+#include "platform/syscalls.hpp"
 #include "config.hpp"
 #include "descriptor.hpp"
 #include "capabilities.hpp"
@@ -48,18 +45,14 @@
 #include "string_util.hpp"
 #include "time.hpp"
 #include "version.hpp"
+#include "platform/cpu.hpp"
 
-static void hcf(void) {
-    for (;;) asm("hlt");
+[[noreturn]] static void hcf() {
+    platform::cpu::halt();
 }
 
 constexpr size_t kMaxMountSpecs = 16;
 constexpr size_t kMaxSpecLen = 32;
-
-constexpr size_t BOOTSTRAP_STACK_SIZE = 0x8000;
-alignas(16) static uint8_t bootstrap_stack[BOOTSTRAP_STACK_SIZE];
-
-static void kernel_main_stage2();
 
 static void collect_boot_specs(char (&root_spec)[kMaxSpecLen],
                                char (&mount_buffers)[kMaxMountSpecs][kMaxSpecLen],
@@ -356,18 +349,12 @@ static void load_module_list_file(const char* boot_cwd) {
     }
 }
 
-extern "C" void kernel_main(void) {
-    uint8_t* stack_top = bootstrap_stack + BOOTSTRAP_STACK_SIZE;
-    asm volatile(
-        "mov %0, %%rsp\n"
-        "xor %%rbp, %%rbp\n"
-        :
-        : "r"(stack_top)
-        : "memory");
-    kernel_main_stage2();
-}
+extern "C" void kernel_core_main() {
+    // Bring serial diagnostics online before any framebuffer dependency so
+    // early architecture and boot-protocol failures remain observable.
+    log_init();
+    log_message(LogLevel::Info, "Kernel entry reached");
 
-static void kernel_main_stage2() {
     if (framebuffer_request.response == nullptr ||
         framebuffer_request.response->framebuffer_count == 0) {
         // limine didn't give us a framebuffer
@@ -440,8 +427,6 @@ static void kernel_main_stage2() {
     Console console = Console(framebuffer_handle);
     kconsole = &console;  // HAVE AT THEE
 
-    log_init();
-
     log_message(LogLevel::Info, "Console online");
     if (kernel_cmdline::truncated()) {
         log_message(
@@ -476,17 +461,19 @@ static void kernel_main_stage2() {
     log_message(LogLevel::Info, "IDT installed");
 
     log_message(LogLevel::Info, "Initializing per-CPU state (BSP)");
-    uint32_t bsp_lapic = lapic::id();
-    percpu::Cpu* bsp_cpu = percpu::find_by_lapic(bsp_lapic);
+    uint32_t bootstrap_processor_id =
+        platform::interrupt_controller::current_processor_id();
+    percpu::Cpu* bsp_cpu =
+        percpu::find_by_processor_id(bootstrap_processor_id);
     if (bsp_cpu == nullptr) {
-        bsp_cpu = percpu::register_cpu(bsp_lapic, 0);
+        bsp_cpu = percpu::register_cpu(bootstrap_processor_id, 0);
     }
     percpu::set_current_cpu(bsp_cpu);
-    percpu::setup_cpu_tss(*bsp_cpu);
-    percpu::setup_cpu_gdt(*bsp_cpu);
+    percpu::initialize_cpu(*bsp_cpu);
     scheduler::register_cpu(bsp_cpu);
-    log_message(LogLevel::Info, "BSP per-CPU GDT/TSS installed (LAPIC=%u)",
-                bsp_lapic);
+    log_message(LogLevel::Info,
+                "Bootstrap processor state installed (hardware ID=%u)",
+                bootstrap_processor_id);
 
     log_message(LogLevel::Info, "Initializing syscall interface");
     syscall::init();
@@ -496,17 +483,19 @@ static void kernel_main_stage2() {
     paging_init();
     log_message(LogLevel::Info, "Paging initialized");
 
-    lapic::init(hhdm_request.response->offset);
-    log_message(LogLevel::Info, "Local APIC initialized");
+    platform::interrupt_controller::initialize(hhdm_request.response->offset);
+    log_message(LogLevel::Info, "Local interrupt controller initialized");
 
     (void)acpi::initialize_tables();
-    ioapic::init(hhdm_request.response->offset, bsp_lapic);
-    (void)ioapic::route_isa_irq(1, 32 + 1);
-    (void)ioapic::route_isa_irq(12, 32 + 12);
+    if constexpr (platform::hardware::legacy_pc) {
+        ioapic::init(hhdm_request.response->offset, bootstrap_processor_id);
+        (void)ioapic::route_isa_irq(1, 32 + 1);
+        (void)ioapic::route_isa_irq(12, 32 + 12);
 
-    log_message(LogLevel::Info, "Initializing PIC");
-    pic::init();
-    log_message(LogLevel::Info, "PIC initialized");
+        log_message(LogLevel::Info, "Initializing PIC");
+        pic::init();
+        log_message(LogLevel::Info, "PIC initialized");
+    }
 
     log_message(LogLevel::Info, "Initializing keyboard");
     keyboard::init();
@@ -516,12 +505,16 @@ static void kernel_main_stage2() {
     mouse::init();
     log_message(LogLevel::Info, "Mouse initialized");
 
-    log_message(LogLevel::Info, "Configuring PIT");
-    pit::init(1000);
-    log_message(LogLevel::Info, "PIT configured");
+    log_message(LogLevel::Info, "Configuring scheduler timer");
+    if (!platform::timer::start_periodic(1000)) {
+        error_screen::display("TIMER_INIT_FAILED", nullptr, nullptr);
+    }
+    log_message(LogLevel::Info, "Scheduler timer configured");
 
-    log_message(LogLevel::Info, "Probing ISA hardware-monitor adapters");
-    it87::init();
+    if constexpr (platform::hardware::legacy_pc) {
+        log_message(LogLevel::Info, "Probing ISA hardware-monitor adapters");
+        it87::init();
+    }
 
     log_message(
         LogLevel::Debug, "Kernel phys base addr: %016x",
@@ -559,11 +552,10 @@ static void kernel_main_stage2() {
                     ? "Random: hardware entropy source available"
                     : "Random: no secure hardware entropy source");
 
-    // Keep timer interrupts gated out of timekeeping until the complete RTC
-    // snapshot has been committed by init_from_rtc().
+    // Publish the platform RTC snapshot before enabling timekeeping ticks.
     log_message(LogLevel::Info, "Initializing wall clock");
     if (!timekeeping::init_from_rtc(1000)) {
-        log_message(LogLevel::Warn, "Wall clock unavailable");
+        log_message(LogLevel::Warn, "Wall clock unavailable; monotonic clock remains available");
     }
 
     if (kconsole != nullptr) {
@@ -571,13 +563,14 @@ static void kernel_main_stage2() {
         kconsole->enable_back_buffer();
         log_message(LogLevel::Info, "Console back buffer enabled");
     }
-    bool pat_ok = cpu::configure_pat_write_combining();
+    bool pat_ok = platform::cache::initialize_write_combining();
     bool wc_pages = false;
     if (pat_ok && fb_virtual != nullptr) {
         wc_pages =
             paging_mark_wc(reinterpret_cast<uint64_t>(fb_virtual), fb_length);
     }
-    bool mtrr_ok = cpu::configure_write_combining(fb_phys_addr, fb_length);
+    bool mtrr_ok = platform::cache::configure_physical_write_combining(
+        fb_phys_addr, fb_length);
 
     if (!pat_ok) {
         log_message(LogLevel::Warn,

@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "platform/cpu.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -49,7 +50,7 @@ void ensure_directory(const char* path);
 
 void lock() {
     while (__atomic_test_and_set(&g_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 

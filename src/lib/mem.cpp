@@ -1,17 +1,12 @@
 #include "mem.hpp"
 
-#include "arch/x86_64/cpu_features.hpp"
+#include "platform/features.hpp"
+#include "platform/memory_ops.hpp"
 
 extern "C" void *memcpy(void *dest, const void *src, size_t n) {
     void* result = dest;
     if (n != 0) {
-        // Neutrino is x86-64-only.  rep movsb is both architecturally
-        // available and lets current CPUs select their optimized fast-string
-        // path, rather than forcing every caller through a byte loop.
-        asm volatile("cld\n\trep movsb"
-                     : "+D"(dest), "+S"(src), "+c"(n)
-                     :
-                     : "memory");
+        platform::memory_ops::copy_forward(dest, src, n);
     }
     return result;
 }
@@ -26,12 +21,7 @@ extern "C" void *memmove(void *dest, const void *src, size_t n) {
         return memcpy(dest, src, n);
     }
 
-    auto* d = static_cast<uint8_t*>(dest) + n - 1;
-    auto* s = static_cast<const uint8_t*>(src) + n - 1;
-    asm volatile("std\n\trep movsb\n\tcld"
-                 : "+D"(d), "+S"(s), "+c"(n)
-                 :
-                 : "memory");
+    platform::memory_ops::copy_backward(dest, src, n);
     return result;
 }
 
@@ -84,23 +74,7 @@ inline void copy_backward_align(uint8_t*& dst,
 inline void copy_sse2_blocks(uint8_t*& dst,
                              const uint8_t*& src,
                              size_t block_count) {
-    asm volatile(
-        "1:\n"
-        "movdqu 0(%[src]), %%xmm0\n"
-        "movdqu 16(%[src]), %%xmm1\n"
-        "movdqu 32(%[src]), %%xmm2\n"
-        "movdqu 48(%[src]), %%xmm3\n"
-        "movdqu %%xmm0, 0(%[dst])\n"
-        "movdqu %%xmm1, 16(%[dst])\n"
-        "movdqu %%xmm2, 32(%[dst])\n"
-        "movdqu %%xmm3, 48(%[dst])\n"
-        "add $64, %[src]\n"
-        "add $64, %[dst]\n"
-        "dec %[count]\n"
-        "jnz 1b\n"
-        : [dst] "+r"(dst), [src] "+r"(src), [count] "+r"(block_count)
-        :
-        : "memory");
+    platform::memory_ops::copy_simd_blocks(dst, src, block_count);
 }
 
 }  // namespace

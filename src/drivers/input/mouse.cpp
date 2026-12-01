@@ -1,12 +1,13 @@
 #include "mouse.hpp"
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 #include "../interrupts/ioapic.hpp"
 #include "../interrupts/pic.hpp"
 #include "../log/logging.hpp"
 #include "../../kernel/descriptor.hpp"
 #include "../../kernel/error.hpp"
 #include "../../kernel/sync.hpp"
+#include "platform/hardware.hpp"
 
 namespace mouse {
 namespace {
@@ -30,6 +31,8 @@ constexpr uint8_t kMouseSetDefaults = 0xF6;
 constexpr uint8_t kMouseDisableStream = 0xF5;
 constexpr uint8_t kMouseEnableStream = 0xF4;
 constexpr uint8_t kMouseGetInfo = 0xE9;
+constexpr uint8_t kMouseGetDeviceId = 0xF2;
+constexpr uint8_t kMouseSetSampleRate = 0xF3;
 constexpr uint8_t kMouseSetScale11 = 0xE6;
 constexpr uint8_t kMouseReset = 0xFF;
 constexpr uint8_t kMouseAck = 0xFA;
@@ -44,15 +47,17 @@ struct SlotBuffer {
 
 SlotBuffer g_buffers[kInputSlots];
 bool g_initialized = false;
-uint8_t g_packet[3];
+uint8_t g_packet[4];
 uint8_t g_packet_index = 0;
+uint8_t g_packet_size = 3;
+uint8_t g_mouse_type = 0;
 bool g_have_last_event = false;
 Event g_last_event{};
 bool g_elan_detected = false;
 
 bool wait_input_clear() {
     for (size_t i = 0; i < 100000; ++i) {
-        if ((inb(kStatusPort) & kStatusInputFull) == 0) {
+        if ((platform::io::read8(kStatusPort) & kStatusInputFull) == 0) {
             return true;
         }
     }
@@ -63,7 +68,7 @@ bool write_command(uint8_t cmd) {
     if (!wait_input_clear()) {
         return false;
     }
-    outb(kStatusPort, cmd);
+    platform::io::write8(kStatusPort, cmd);
     return true;
 }
 
@@ -71,18 +76,18 @@ bool write_data(uint8_t data) {
     if (!wait_input_clear()) {
         return false;
     }
-    outb(kDataPort, data);
+    platform::io::write8(kDataPort, data);
     return true;
 }
 
 bool read_data(uint8_t& data, bool auxiliary_only = false,
                size_t attempts = 100000) {
     for (size_t i = 0; i < attempts; ++i) {
-        uint8_t status = inb(kStatusPort);
+        uint8_t status = platform::io::read8(kStatusPort);
         if ((status & kStatusOutputFull) == 0) {
             continue;
         }
-        uint8_t value = inb(kDataPort);
+        uint8_t value = platform::io::read8(kDataPort);
         if (auxiliary_only && (status & kStatusAuxData) == 0) {
             continue;
         }
@@ -94,10 +99,10 @@ bool read_data(uint8_t& data, bool auxiliary_only = false,
 
 void drain_output() {
     for (size_t i = 0; i < 32; ++i) {
-        if ((inb(kStatusPort) & kStatusOutputFull) == 0) {
+        if ((platform::io::read8(kStatusPort) & kStatusOutputFull) == 0) {
             return;
         }
-        (void)inb(kDataPort);
+        (void)platform::io::read8(kDataPort);
     }
 }
 
@@ -115,6 +120,23 @@ bool get_mouse_info(uint8_t (&info)[3]) {
     }
     return read_data(info[0], true) && read_data(info[1], true) &&
            read_data(info[2], true);
+}
+
+bool set_sample_rate(uint8_t rate) {
+    return write_mouse(kMouseSetSampleRate) && write_mouse(rate);
+}
+
+uint8_t enable_wheel_packets() {
+    // Microsoft IntelliMouse-compatible devices switch to four-byte packets
+    // after seeing this sample-rate sequence. Devices that do not implement
+    // it remain in the standard three-byte mode.
+    if (!set_sample_rate(200) || !set_sample_rate(100) ||
+        !set_sample_rate(80) || !write_mouse(kMouseGetDeviceId)) {
+        return 0;
+    }
+    uint8_t device_id = 0;
+    if (!read_data(device_id, true)) return 0;
+    return (device_id == 3 || device_id == 4) ? device_id : 0;
 }
 
 bool detect_elan() {
@@ -171,6 +193,8 @@ bool configure_auxiliary_port(bool reset_device) {
     if (!write_mouse(kMouseSetDefaults)) {
         log_message(LogLevel::Warn, "Mouse: failed to set defaults");
     }
+    g_mouse_type = enable_wheel_packets();
+    g_packet_size = g_mouse_type ? 4 : 3;
     if (!write_mouse(kMouseEnableStream)) {
         log_message(LogLevel::Warn, "Mouse: failed to enable streaming");
         return false;
@@ -234,23 +258,31 @@ void init() {
     g_have_last_event = false;
     g_last_event = {};
 
-    if (!configure_auxiliary_port(false)) {
-        log_message(LogLevel::Warn,
-                    "Mouse: failed to initialize auxiliary port");
-    } else if (g_elan_detected) {
-        log_message(LogLevel::Info,
-                    "Mouse: ELAN PS/2-compatible touchpad detected");
-    }
+    if constexpr (platform::hardware::legacy_pc) {
+        if (!configure_auxiliary_port(false)) {
+            log_message(LogLevel::Warn,
+                        "Mouse: failed to initialize auxiliary port");
+        } else if (g_elan_detected) {
+            log_message(LogLevel::Info,
+                        "Mouse: ELAN PS/2-compatible touchpad detected");
+        } else if (g_packet_size == 4) {
+            log_message(LogLevel::Info,
+                        "Mouse: IntelliMouse-compatible wheel enabled");
+        }
 
-    if (!ioapic::handles_irq(12)) {
-        pic::set_mask(2, false);
-        pic::set_mask(12, false);
+        if (!ioapic::handles_irq(12)) {
+            pic::set_mask(2, false);
+            pic::set_mask(12, false);
+        }
     }
 
     g_initialized = true;
 }
 
 void recover_after_acpi_mode() {
+    if constexpr (!platform::hardware::legacy_pc) {
+        return;
+    }
     if (!g_initialized) {
         return;
     }
@@ -272,8 +304,11 @@ void recover_after_acpi_mode() {
 }
 
 void handle_irq() {
+    if constexpr (!platform::hardware::legacy_pc) {
+        return;
+    }
     while (true) {
-        uint8_t status = inb(kStatusPort);
+        uint8_t status = platform::io::read8(kStatusPort);
         if ((status & kStatusOutputFull) == 0) {
             return;
         }
@@ -281,12 +316,12 @@ void handle_irq() {
             return;
         }
 
-        uint8_t data = inb(kDataPort);
+        uint8_t data = platform::io::read8(kDataPort);
         if (g_packet_index == 0 && (data & 0x08) == 0) {
             continue;
         }
         g_packet[g_packet_index++] = data;
-        if (g_packet_index < 3) {
+        if (g_packet_index < g_packet_size) {
             continue;
         }
         g_packet_index = 0;
@@ -295,12 +330,20 @@ void handle_irq() {
         ev.buttons = static_cast<uint8_t>(g_packet[0] & 0x07);
         ev.dx = static_cast<int8_t>(g_packet[1]);
         ev.dy = static_cast<int8_t>(g_packet[2]);
-        ev.reserved = 0;
+        ev.wheel = 0;
+        if (g_mouse_type == 3) {
+            ev.wheel = static_cast<int8_t>(g_packet[3]);
+        } else if (g_mouse_type == 4) {
+            uint8_t wheel_nibble = static_cast<uint8_t>(g_packet[3] & 0x0F);
+            if ((wheel_nibble & 0x08) != 0) wheel_nibble |= 0xF0;
+            ev.wheel = static_cast<int8_t>(wheel_nibble);
+        }
 
         if (g_have_last_event &&
             ev.buttons == g_last_event.buttons &&
-            ev.dx == 0 && ev.dy == 0 &&
-            g_last_event.dx == 0 && g_last_event.dy == 0) {
+            ev.dx == 0 && ev.dy == 0 && ev.wheel == 0 &&
+            g_last_event.dx == 0 && g_last_event.dy == 0 &&
+            g_last_event.wheel == 0) {
             continue;
         }
         g_last_event = ev;

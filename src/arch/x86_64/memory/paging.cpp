@@ -741,13 +741,13 @@ bool paging_finish_smp_bootstrap() {
         uint64_t start = align_down(entry->base, PAGE_SIZE);
         end = align_up(end, PAGE_SIZE);
         for (uint64_t phys = start; phys < end; phys += PAGE_SIZE) {
-            ok = paging_set_executable_cr3(g_kernel_cr3,
+            ok = paging_set_executable_in_address_space(g_kernel_cr3,
                                             phys + g_hhdm_offset,
                                             false) && ok;
-            ok = paging_set_writable_cr3(g_kernel_cr3,
+            ok = paging_set_writable_in_address_space(g_kernel_cr3,
                                          phys + g_hhdm_offset,
                                          true) && ok;
-            ok = paging_set_writable_cr3(g_kernel_cr3,
+            ok = paging_set_writable_in_address_space(g_kernel_cr3,
                                          phys,
                                          true) && ok;
         }
@@ -847,13 +847,7 @@ bool paging_mark_wc(uint64_t virt, uint64_t length) {
     return true;
 }
 
-uint64_t paging_cr3() {
-    // AP bootstrap callers need the kernel address space, not a process CR3
-    // that happened to be active on another CPU.
-    return g_kernel_cr3;
-}
-
-uint64_t paging_kernel_cr3() {
+uint64_t paging_kernel_address_space() {
     return g_kernel_cr3;
 }
 
@@ -869,7 +863,7 @@ uint64_t paging_kernel_phys_size() {
     return g_kernel_size;
 }
 
-void paging_switch_cr3(uint64_t new_cr3) {
+void paging_switch_address_space(uint64_t new_cr3) {
     if (new_cr3 == 0) {
         return;
     }
@@ -1005,7 +999,7 @@ void paging_destroy_address_space(uint64_t cr3) {
     }
 }
 
-bool paging_map_page_cr3(uint64_t cr3, uint64_t virt, uint64_t phys, uint64_t flags) {
+bool paging_map_page_in_address_space(uint64_t cr3, uint64_t virt, uint64_t phys, uint64_t flags) {
     if (cr3 == 0) {
         return false;
     }
@@ -1020,7 +1014,7 @@ bool paging_map_page_cr3(uint64_t cr3, uint64_t virt, uint64_t phys, uint64_t fl
            shootdown_all_cpus(TlbShootdownKind::Page, cr3, virt);
 }
 
-bool paging_unmap_page_cr3(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
+bool paging_unmap_page_in_address_space(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
     phys_out = 0;
     if (cr3 == 0) {
         return false;
@@ -1081,7 +1075,7 @@ bool paging_unmap_page_cr3(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
     return flushed;
 }
 
-bool paging_resolve_cr3(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
+bool paging_resolve_in_address_space(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
     phys_out = 0;
     if (cr3 == 0) {
         return false;
@@ -1131,7 +1125,7 @@ bool paging_resolve_cr3(uint64_t cr3, uint64_t virt, uint64_t& phys_out) {
     return true;
 }
 
-bool paging_flags_cr3(uint64_t cr3, uint64_t virt, uint64_t& flags_out) {
+bool paging_flags_in_address_space(uint64_t cr3, uint64_t virt, uint64_t& flags_out) {
     flags_out = 0;
     if (cr3 == 0) {
         return false;
@@ -1184,7 +1178,7 @@ bool paging_flags_cr3(uint64_t cr3, uint64_t virt, uint64_t& flags_out) {
     return true;
 }
 
-bool paging_set_writable_cr3_impl(uint64_t cr3,
+bool paging_set_writable_in_address_space_impl(uint64_t cr3,
                                   uint64_t virt,
                                   bool writable,
                                   bool flush) {
@@ -1231,17 +1225,17 @@ bool paging_set_writable_cr3_impl(uint64_t cr3,
     return !flush || shootdown_all_cpus(TlbShootdownKind::Page, cr3, virt);
 }
 
-bool paging_set_writable_cr3(uint64_t cr3, uint64_t virt, bool writable) {
-    return paging_set_writable_cr3_impl(cr3, virt, writable, true);
+bool paging_set_writable_in_address_space(uint64_t cr3, uint64_t virt, bool writable) {
+    return paging_set_writable_in_address_space_impl(cr3, virt, writable, true);
 }
 
-bool paging_set_writable_cr3_deferred(uint64_t cr3,
+bool paging_set_writable_in_address_space_deferred(uint64_t cr3,
                                       uint64_t virt,
                                       bool writable) {
-    return paging_set_writable_cr3_impl(cr3, virt, writable, false);
+    return paging_set_writable_in_address_space_impl(cr3, virt, writable, false);
 }
 
-bool paging_set_executable_cr3_impl(uint64_t cr3,
+bool paging_set_executable_in_address_space_impl(uint64_t cr3,
                                     uint64_t virt,
                                     bool executable,
                                     bool flush) {
@@ -1285,16 +1279,16 @@ bool paging_set_executable_cr3_impl(uint64_t cr3,
     return !flush || shootdown_all_cpus(TlbShootdownKind::Page, cr3, virt);
 }
 
-bool paging_set_executable_cr3(uint64_t cr3,
+bool paging_set_executable_in_address_space(uint64_t cr3,
                                uint64_t virt,
                                bool executable) {
-    return paging_set_executable_cr3_impl(cr3, virt, executable, true);
+    return paging_set_executable_in_address_space_impl(cr3, virt, executable, true);
 }
 
-bool paging_set_executable_cr3_deferred(uint64_t cr3,
+bool paging_set_executable_in_address_space_deferred(uint64_t cr3,
                                         uint64_t virt,
                                         bool executable) {
-    return paging_set_executable_cr3_impl(cr3, virt, executable, false);
+    return paging_set_executable_in_address_space_impl(cr3, virt, executable, false);
 }
 
 bool paging_flush_tlb_context(uint64_t cr3) {

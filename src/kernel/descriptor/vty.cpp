@@ -44,7 +44,7 @@ sync::SpinLock g_vty_pool_lock;
 
 inline void lock_vty(Vty& vty) {
     while (__atomic_test_and_set(&vty.lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -329,7 +329,7 @@ int64_t vty_read(process::Task& proc,
         if (count == 0) {
             break;
         }
-        if (!vm::copy_to_user(proc.cr3,
+        if (!vm::copy_to_user(proc.address_space,
                               user_address + total,
                               buffer,
                               count)) {
@@ -361,7 +361,7 @@ int64_t vty_write(process::Task& proc,
     uint8_t buffer[128];
     while (remaining > 0) {
         size_t chunk = (remaining > sizeof(buffer)) ? sizeof(buffer) : remaining;
-        if (!vm::copy_from_user(proc.cr3,
+        if (!vm::copy_from_user(proc.address_space,
                                 buffer,
                                 user_address + total,
                                 chunk)) {

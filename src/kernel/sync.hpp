@@ -1,26 +1,22 @@
 #pragma once
 
-#include <stdint.h>
+#include "platform/cpu.hpp"
 
 namespace sync {
 
-inline uint64_t disable_interrupts() {
-    uint64_t flags;
-    asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
-    return flags;
+inline platform::cpu::InterruptState disable_interrupts() {
+    return platform::cpu::disable_interrupts();
 }
 
-inline void restore_interrupts(uint64_t flags) {
-    if ((flags & (1ull << 9)) != 0) {
-        asm volatile("sti" ::: "memory");
-    }
+inline void restore_interrupts(platform::cpu::InterruptState state) {
+    platform::cpu::restore_interrupts(state);
 }
 
 class SpinLock {
 public:
     void lock() {
         while (__atomic_test_and_set(&locked_, __ATOMIC_ACQUIRE)) {
-            asm volatile("pause");
+            platform::cpu::relax();
         }
     }
     bool try_lock() { return !__atomic_test_and_set(&locked_, __ATOMIC_ACQUIRE); }
@@ -49,7 +45,7 @@ public:
     IrqLockGuard& operator=(const IrqLockGuard&) = delete;
 private:
     SpinLock& lock_;
-    uint64_t flags_;
+    platform::cpu::InterruptState flags_;
 };
 
 }  // namespace sync

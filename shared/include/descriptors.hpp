@@ -311,7 +311,7 @@ struct MouseEvent {
     int8_t dx;
     int8_t dy;
     uint8_t buttons;
-    uint8_t reserved;
+    int8_t wheel;
 };
 
 struct ColorPair {

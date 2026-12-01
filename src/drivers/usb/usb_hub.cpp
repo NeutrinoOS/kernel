@@ -1,4 +1,5 @@
 #include "usb_hub.hpp"
+#include "platform/cpu.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -67,7 +68,7 @@ void delay_milliseconds(uint32_t milliseconds) {
     uint64_t duration = static_cast<uint64_t>(milliseconds) *
                         kNanosecondsPerMillisecond;
     while (timekeeping::nanoseconds_since_boot() - start < duration) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 

@@ -99,7 +99,7 @@ extern "C" void isr_handler(InterruptFrame* regs) {
             if (has_task) {
                 process::record_tick(user_mode);
             }
-            timekeeping::tick_pit();
+            timekeeping::tick();
             scheduler::tick(*regs);
             pic::send_eoi(0);
             lapic::eoi();
@@ -148,37 +148,13 @@ extern "C" void isr_handler(InterruptFrame* regs) {
     if (regs->exception == 14 && (regs->cs & 0x3) != 0) {
         uint64_t fault_address = 0;
         asm volatile("mov %%cr2, %0" : "=r"(fault_address));
-        process::Task* proc = process::current();
         regs->fault_address = fault_address;
         const bool write = (regs->error_code & (1u << 1)) != 0;
         const bool execute = (regs->error_code & (1u << 4)) != 0;
         const bool recoverable =
             (regs->error_code & 0x1u) == 0 || write;
-        size_t max_stack_length = process::kMaxThreadStackSize;
-        if (proc != nullptr && proc->resources != nullptr) {
-            const vm::Usage memory_usage = vm::usage(proc->cr3);
-            const uint64_t virtual_limit =
-                proc->resources->limits.max_virtual_bytes;
-            uint64_t available = 0;
-            if (memory_usage.virtual_bytes < virtual_limit) {
-                available = virtual_limit - memory_usage.virtual_bytes;
-            }
-            const uint64_t permitted =
-                available > UINT64_MAX - proc->stack_region.length
-                    ? UINT64_MAX
-                    : available + proc->stack_region.length;
-            if (permitted < max_stack_length) {
-                max_stack_length = static_cast<size_t>(permitted);
-            }
-        }
-        if (recoverable && proc != nullptr &&
-            vm::handle_page_fault(proc->cr3,
-                                  fault_address,
-                                  write,
-                                  execute,
-                                  &proc->stack_region,
-                                  regs->rsp,
-                                  max_stack_length)) {
+        if (recoverable && process::handle_user_page_fault(
+                fault_address, write, execute, regs->rsp)) {
             return;
         }
     }
@@ -249,12 +225,12 @@ extern "C" void isr_handler(InterruptFrame* regs) {
         uint8_t insn[8]{};
         bool have_insn = false;
         if (auto* cur = process::current()) {
-            have_insn = vm::copy_from_user(cur->cr3, insn, regs->rip, sizeof(insn));
+            have_insn = vm::copy_from_user(cur->address_space, insn, regs->rip, sizeof(insn));
             uint64_t rip_phys = 0;
             uint64_t rip_flags = 0;
             bool have_mapping =
-                paging_resolve_cr3(cur->cr3, regs->rip, rip_phys) &&
-                paging_flags_cr3(cur->cr3, regs->rip, rip_flags);
+                paging_resolve_in_address_space(cur->address_space, regs->rip, rip_phys) &&
+                paging_flags_in_address_space(cur->address_space, regs->rip, rip_flags);
             if (have_mapping) {
                 log_message(LogLevel::Debug,
                             "RIP mapping: phys=%016llx flags=%016llx writable=%u",
@@ -315,7 +291,7 @@ extern "C" void isr_handler(InterruptFrame* regs) {
         if ((regs->cs & 0x3) != 0) {
             if (auto* cur = process::current()) {
                 have_stack_words =
-                    vm::copy_from_user(cur->cr3,
+                    vm::copy_from_user(cur->address_space,
                                        stack_words,
                                        regs->rsp,
                                        sizeof(stack_words));

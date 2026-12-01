@@ -1,8 +1,9 @@
 #include "process.hpp"
 
-#include "arch/x86_64/percpu.hpp"
-#include "arch/x86_64/registers.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/percpu.hpp"
+#include "platform/cpu.hpp"
+#include "platform/registers.hpp"
+#include "platform/memory.hpp"
 #include "capabilities.hpp"
 #include "drivers/log/logging.hpp"
 #include "error.hpp"
@@ -41,7 +42,7 @@ constexpr uint32_t kInitPid = 1;
 namespace process {
 
 struct AddressSpace {
-    uint64_t cr3;
+    AddressSpaceHandle address_space;
     uint32_t refcount;
     bool in_use;
     bool exiting;
@@ -55,14 +56,13 @@ process::AddressSpace g_address_spaces[process::kMaxTasks]{};
 process::ProcessResources g_process_resources[process::kMaxTasks]{};
 
 bool running_on_task_stack(const process::Task& proc) {
-    uint64_t rsp = 0;
-    asm volatile("mov %%rsp, %0" : "=r"(rsp));
+    const uintptr_t rsp = platform::cpu::stack_pointer();
     return rsp >= proc.kernel_stack_base && rsp < proc.kernel_stack_top;
 }
 
 void reset_task(process::Task& proc) {
     proc.pid = 0;
-    proc.address_space = nullptr;
+    proc.address_space_owner = nullptr;
     proc.resources = nullptr;
     proc.fs_base = 0;
     proc.user_ip = 0;
@@ -210,20 +210,20 @@ void release_shared_resources(process::Task& proc) {
 }
 
 process::AddressSpace* create_address_space() {
-    uint64_t cr3 = paging_create_address_space();
-    if (cr3 == 0) {
+    AddressSpaceHandle address_space = paging_create_address_space();
+    if (address_space == 0) {
         return nullptr;
     }
     sync::IrqLockGuard guard(g_address_space_lock);
     for (auto& space : g_address_spaces) {
         if (!space.in_use) {
-            space.cr3 = cr3;
+            space.address_space = address_space;
             space.refcount = 1;
             space.in_use = true;
             return &space;
         }
     }
-    paging_destroy_address_space(cr3);
+    paging_destroy_address_space(address_space);
     return nullptr;
 }
 
@@ -231,7 +231,7 @@ void release_address_space(process::AddressSpace* space) {
     if (space == nullptr) {
         return;
     }
-    uint64_t cr3 = 0;
+    AddressSpaceHandle address_space = 0;
     {
         sync::IrqLockGuard guard(g_address_space_lock);
         if (!space->in_use || space->refcount == 0) {
@@ -241,11 +241,11 @@ void release_address_space(process::AddressSpace* space) {
         if (space->refcount != 0) {
             return;
         }
-        cr3 = space->cr3;
+        address_space = space->address_space;
         *space = {};
     }
-    vm::release_address_space(cr3);
-    paging_destroy_address_space(cr3);
+    vm::release_address_space(address_space);
+    paging_destroy_address_space(address_space);
 }
 
 bool tid_in_use(uint32_t tid) {
@@ -317,7 +317,7 @@ void init() {
         g_task_table[i].is_kernel_task = false;
         g_task_table[i].kernel_entry = nullptr;
         g_task_table[i].tid = 0;
-        g_task_table[i].cr3 = paging_kernel_cr3();
+        g_task_table[i].address_space = paging_kernel_address_space();
         g_task_table[i].kernel_stack_base =
             reinterpret_cast<uint64_t>(&g_kernel_stacks[i][0]);
         g_task_table[i].kernel_stack_top =
@@ -362,8 +362,8 @@ Task* allocate() {
         return nullptr;
     }
     proc->pid = proc->tid;
-    proc->address_space = space;
-    proc->cr3 = space->cr3;
+    proc->address_space_owner = space;
+    proc->address_space = space->address_space;
     if (!attach_new_resources(*proc)) {
         release_address_space(space);
         proc->tid = 0;
@@ -391,8 +391,8 @@ Task* allocate_init_task() {
         return nullptr;
     }
     proc->pid = proc->tid;
-    proc->address_space = space;
-    proc->cr3 = space->cr3;
+    proc->address_space_owner = space;
+    proc->address_space = space->address_space;
     if (!attach_new_resources(*proc)) {
         release_address_space(space);
         proc->tid = 0;
@@ -427,13 +427,13 @@ Task* create_user_thread(Task& owner,
                          uint64_t argument,
                          size_t stack_size,
                          uint64_t tls_base) {
-    if (owner.is_kernel_task || owner.address_space == nullptr ||
-        owner.cr3 == 0 || !vm::is_user_range(entry, 1) ||
+    if (owner.is_kernel_task || owner.address_space_owner == nullptr ||
+        owner.address_space == 0 || !vm::is_user_range(entry, 1) ||
         (tls_base != 0 && !vm::is_user_range(tls_base, 1))) {
         return nullptr;
     }
     uint64_t entry_flags = 0;
-    if (!paging_flags_cr3(owner.cr3, entry, entry_flags) ||
+    if (!paging_flags_in_address_space(owner.address_space, entry, entry_flags) ||
         (entry_flags & PAGE_FLAG_USER) == 0 ||
         (entry_flags & PAGE_FLAG_NO_EXECUTE) != 0) {
         return nullptr;
@@ -445,7 +445,7 @@ Task* create_user_thread(Task& owner,
         stack_size > kMaxThreadStackSize) {
         return nullptr;
     }
-    vm::Usage memory_usage = vm::usage(owner.cr3);
+    vm::Usage memory_usage = vm::usage(owner.address_space);
     if (memory_usage.virtual_bytes >
             owner.resources->limits.max_virtual_bytes ||
         stack_size > owner.resources->limits.max_virtual_bytes -
@@ -459,7 +459,7 @@ Task* create_user_thread(Task& owner,
     }
     {
         sync::IrqLockGuard guard(g_address_space_lock);
-        AddressSpace* space = owner.address_space;
+        AddressSpace* space = owner.address_space_owner;
         if (!space->in_use || space->exiting ||
             space->refcount == UINT32_MAX) {
             thread->tid = 0;
@@ -469,11 +469,11 @@ Task* create_user_thread(Task& owner,
         ++space->refcount;
         thread->pid =
             owner.pid != 0 ? owner.pid : owner.tid;
-        thread->address_space = space;
-        thread->cr3 = space->cr3;
+        thread->address_space_owner = space;
+        thread->address_space = space->address_space;
     }
     if (!retain_shared_resources(owner.resources)) {
-        release_address_space(thread->address_space);
+        release_address_space(thread->address_space_owner);
         thread->tid = 0;
         reset_task(*thread);
         store_state(*thread, State::Unused);
@@ -493,10 +493,10 @@ Task* create_user_thread(Task& owner,
                       sizeof(thread->image_path),
                       owner.image_path);
 
-    thread->stack_region = vm::allocate_user_stack(thread->cr3, stack_size);
+    thread->stack_region = vm::allocate_user_stack(thread->address_space, stack_size);
     if (thread->stack_region.top == 0) {
         release_shared_resources(*thread);
-        release_address_space(thread->address_space);
+        release_address_space(thread->address_space_owner);
         thread->tid = 0;
         reset_task(*thread);
         store_state(*thread, State::Unused);
@@ -504,19 +504,11 @@ Task* create_user_thread(Task& owner,
     }
 
     thread->user_ip = entry;
-    // A userspace thread entry is an ordinary System V AMD64 function, but
-    // the scheduler enters it directly instead of using `call`. Emulate the
-    // call instruction's eight-byte return-address push so the function sees
-    // RSP % 16 == 8 on entry. Compilers rely on this for aligned SSE spills.
-    thread->user_sp =
-        ((thread->stack_region.top - 16ull) & ~0xFull) - sizeof(uint64_t);
-    memset(&thread->context, 0, sizeof(thread->context));
-    thread->context.user_rip = thread->user_ip;
-    thread->context.user_rsp = thread->user_sp;
-    thread->context.user_rflags = 0x202;
-    thread->context.r11 = 0x202;
-    thread->context.rdi = argument;
-    thread->context.rax = 0;
+    thread->user_sp = syscall::initial_user_stack(thread->stack_region.top);
+    syscall::initialize_user_frame(thread->context,
+                                   thread->user_ip,
+                                   thread->user_sp,
+                                   argument);
     thread->has_context = true;
     store_state(*thread, State::Ready);
     scheduler::enqueue(thread);
@@ -548,10 +540,10 @@ Task* current() {
 void set_current(Task* proc) {
     percpu::set_current_task(proc);
     if (proc != nullptr) {
-        uint64_t target_cr3 =
-            (proc->cr3 != 0) ? proc->cr3 : paging_kernel_cr3();
-        if (target_cr3 != 0) {
-            paging_switch_cr3(target_cr3);
+        AddressSpaceHandle target_address_space =
+            (proc->address_space != 0) ? proc->address_space : paging_kernel_address_space();
+        if (target_address_space != 0) {
+            paging_switch_address_space(target_address_space);
         }
         cpu::write_fs_base(proc->fs_base);
     }
@@ -634,7 +626,7 @@ size_t usage_snapshot(descriptor_defs::TaskUsage* out, size_t max_entries) {
         snapshot.process_id = proc.pid;
         snapshot.user_ticks = proc.user_ticks;
         snapshot.kernel_ticks = proc.kernel_ticks;
-        vm::Usage memory_usage = vm::usage(proc.cr3);
+        vm::Usage memory_usage = vm::usage(proc.address_space);
         snapshot.virtual_bytes = memory_usage.virtual_bytes;
         snapshot.resident_bytes = memory_usage.resident_bytes;
         snapshot.shared_bytes = memory_usage.shared_bytes;
@@ -727,7 +719,7 @@ void terminate(Task& proc, uint16_t exit_code) {
     State state = load_state(proc);
     for (;;) {
         if (state == State::Waking) {
-            asm volatile("pause");
+            platform::cpu::relax();
             state = load_state(proc);
             continue;
         }
@@ -800,10 +792,10 @@ void terminate(Task& proc, uint16_t exit_code) {
 void terminate_group(Task& proc, uint16_t exit_code) {
     const uint32_t process_id =
         proc.pid != 0 ? proc.pid : proc.tid;
-    if (proc.address_space != nullptr) {
+    if (proc.address_space_owner != nullptr) {
         sync::IrqLockGuard guard(g_address_space_lock);
-        if (proc.address_space->in_use) {
-            proc.address_space->exiting = true;
+        if (proc.address_space_owner->in_use) {
+            proc.address_space_owner->exiting = true;
         }
     }
 
@@ -1233,7 +1225,7 @@ bool get_usage(const Task& proc, ProcessUsage& usage) {
                 ? 1u
                 : 0u;
     }
-    vm::Usage memory = vm::usage(proc.cr3);
+    vm::Usage memory = vm::usage(proc.address_space);
     usage.virtual_bytes = memory.virtual_bytes;
     usage.resident_bytes = memory.resident_bytes;
     usage.cpu_ticks =
@@ -1312,11 +1304,11 @@ bool trace_read_memory(Task& tracer,
         if (chunk > sizeof(bounce)) {
             chunk = sizeof(bounce);
         }
-        if (!vm::copy_from_user(target->cr3,
+        if (!vm::copy_from_user(target->address_space,
                                 bounce,
                                 target_address + copied,
                                 chunk) ||
-            !vm::copy_to_user(tracer.cr3,
+            !vm::copy_to_user(tracer.address_space,
                               user_buffer + copied,
                               bounce,
                               chunk)) {
@@ -1347,11 +1339,11 @@ bool trace_write_memory(Task& tracer,
         if (chunk > sizeof(bounce)) {
             chunk = sizeof(bounce);
         }
-        if (!vm::copy_from_user(tracer.cr3,
+        if (!vm::copy_from_user(tracer.address_space,
                                 bounce,
                                 user_buffer + copied,
                                 chunk) ||
-            !vm::copy_to_user(target->cr3,
+            !vm::copy_to_user(target->address_space,
                               target_address + copied,
                               bounce,
                               chunk)) {
@@ -1374,7 +1366,7 @@ bool trace_get_registers(Task& tracer,
         load_state(*target) != State::Suspended) {
         return false;
     }
-    return vm::copy_to_user(tracer.cr3,
+    return vm::copy_to_user(tracer.address_space,
                             user_buffer,
                             &target->context,
                             sizeof(target->context));
@@ -1395,7 +1387,7 @@ int64_t futex_wait(Task& caller,
     }
     sync::IrqLockGuard guard(g_futex_lock);
     uint32_t observed = 0;
-    if (!vm::copy_from_user(caller.cr3,
+    if (!vm::copy_from_user(caller.address_space,
                             &observed,
                             user_address,
                             sizeof(observed))) {
@@ -1421,7 +1413,7 @@ int64_t futex_wait_timed(Task& caller,
     }
     sync::IrqLockGuard guard(g_futex_lock);
     uint32_t observed = 0;
-    if (!vm::copy_from_user(caller.cr3,
+    if (!vm::copy_from_user(caller.address_space,
                             &observed,
                             user_address,
                             sizeof(observed))) {
@@ -1450,7 +1442,7 @@ size_t futex_wake(Task& caller,
     sync::IrqLockGuard guard(g_futex_lock);
     for (size_t i = 0; i < kMaxTasks && woken < max_count; ++i) {
         Task& waiter = g_task_table[i];
-        if (waiter.cr3 != caller.cr3 ||
+        if (waiter.address_space != caller.address_space ||
             waiter.wait_reason != WaitReason::Futex ||
             waiter.waiting_on != reinterpret_cast<void*>(user_address)) {
             continue;
@@ -1530,7 +1522,7 @@ Task* allocate_kernel_task(void (*entry)(Task&)) {
     if (proc == nullptr) {
         return nullptr;
     }
-    proc->cr3 = paging_kernel_cr3();
+    proc->address_space = paging_kernel_address_space();
     proc->pid = proc->tid;
     proc->is_kernel_task = true;
     proc->kernel_entry = entry;
@@ -1598,11 +1590,11 @@ void reclaim(Task& proc) {
 
     release_shared_resources(proc);
     loader::release_dynamic_objects(proc);
-    vm::release_user_region(proc.cr3,
+    vm::release_user_region(proc.address_space,
                             vm::Region{proc.stack_region.base,
                                        proc.stack_region.length});
-    if (!proc.is_kernel_task && proc.address_space != nullptr) {
-        release_address_space(proc.address_space);
+    if (!proc.is_kernel_task && proc.address_space_owner != nullptr) {
+        release_address_space(proc.address_space_owner);
     }
 
     // Do not leave children pointing at a slot that can be reused for an
@@ -1640,9 +1632,30 @@ void reclaim(Task& proc) {
     }
 
     proc.tid = 0;
-    proc.cr3 = paging_kernel_cr3();
+    proc.address_space = paging_kernel_address_space();
     reset_task(proc);
     store_state(proc, State::Unused);
+}
+
+bool handle_user_page_fault(uint64_t address, bool write, bool execute,
+                            uint64_t user_stack_pointer) {
+    Task* task = current();
+    if (task == nullptr) return false;
+    size_t max_stack_length = kMaxThreadStackSize;
+    if (task->resources != nullptr) {
+        const vm::Usage memory_usage = vm::usage(task->address_space);
+        const uint64_t limit = task->resources->limits.max_virtual_bytes;
+        const uint64_t available = memory_usage.virtual_bytes < limit
+                                       ? limit - memory_usage.virtual_bytes : 0;
+        const uint64_t permitted = available > UINT64_MAX - task->stack_region.length
+                                       ? UINT64_MAX : available + task->stack_region.length;
+        if (permitted < max_stack_length) {
+            max_stack_length = static_cast<size_t>(permitted);
+        }
+    }
+    return vm::handle_page_fault(task->address_space, address, write, execute,
+                                 &task->stack_region, user_stack_pointer,
+                                 max_stack_length);
 }
 
 }  // namespace process

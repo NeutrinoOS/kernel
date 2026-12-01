@@ -87,6 +87,14 @@ Cpu* find_by_lapic(uint32_t lapic_id) {
     return nullptr;
 }
 
+Cpu* find_by_processor_id(uint32_t processor_id) {
+    return find_by_lapic(processor_id);
+}
+
+uint32_t hardware_id(const Cpu& cpu) {
+    return cpu.lapic_id;
+}
+
 size_t cpu_count() {
     return g_cpu_count;
 }
@@ -96,6 +104,11 @@ void set_current_cpu(Cpu* cpu) {
         write_msr(kMsrGsBase, 0);
         write_msr(kMsrKernelGsBase, reinterpret_cast<uint64_t>(cpu));
     }
+}
+
+void initialize_cpu(Cpu& cpu) {
+    setup_cpu_tss(cpu);
+    setup_cpu_gdt(cpu);
 }
 
 void prepare_user_entry() {

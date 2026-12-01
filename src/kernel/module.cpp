@@ -1,7 +1,9 @@
+#include "platform/cpu.hpp"
 #include "kernel/module.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
-#include "arch/x86_64/lapic.hpp"
+#include "platform/memory.hpp"
+#include "platform/elf.hpp"
+#include "platform/interrupt_controller.hpp"
 #include "drivers/audio/audio_output.hpp"
 #include "drivers/console/console.hpp"
 #include "drivers/display_accel.hpp"
@@ -591,7 +593,7 @@ void release_module_image(LoadedDiskModule& loaded) {
 bool protect_module_sections(const uint8_t* data,
                              const Elf64Ehdr& header,
                              const uint64_t (&section_addrs)[kMaxSections]) {
-    uint64_t cr3 = paging_kernel_cr3();
+    AddressSpaceHandle address_space = paging_kernel_address_space();
     for (size_t i = 0; i < header.shnum; ++i) {
         const Elf64Shdr* section = section_at(data, header, i);
         if (section == nullptr ||
@@ -617,8 +619,8 @@ bool protect_module_sections(const uint8_t* data,
             return false;
         }
         for (uint64_t page = start; page < end; page += kPageSize) {
-            if (!paging_set_writable_cr3(cr3, page, writable) ||
-                !paging_set_executable_cr3(cr3, page, executable)) {
+            if (!paging_set_writable_in_address_space(address_space, page, writable) ||
+                !paging_set_executable_in_address_space(address_space, page, executable)) {
                 log_message(LogLevel::Warn,
                             "Module: failed to apply section permissions");
                 return false;
@@ -702,7 +704,8 @@ bool resolve_external_symbol(const char* name, uint64_t& out_value) {
          reinterpret_cast<uint64_t>(&module_console_present)},
         {"kconsole", reinterpret_cast<uint64_t>(&kconsole)},
         {"_ZN5lapic2idEv",
-         reinterpret_cast<uint64_t>(&lapic::id)},
+         reinterpret_cast<uint64_t>(
+             &platform::interrupt_controller::current_processor_id)},
         {"_ZN6memory17alloc_kernel_pageEv",
          reinterpret_cast<uint64_t>(&memory::alloc_kernel_page)},
         {"_ZN6memory24alloc_kernel_block_pagesEm",
@@ -1085,6 +1088,10 @@ bool info_at(size_t index, ModuleInfo& out_info) {
 }
 
 bool load_from_file(const char* path) {
+    if constexpr (!platform::elf::relocatable_modules_supported) {
+        log_message(LogLevel::Warn, "Module: dynamic kernel modules are unavailable on this architecture");
+        return false;
+    }
     ModuleLoadGuard load_guard;
     if (!load_guard) {
         log_message(LogLevel::Warn, "Module: another load is in progress");

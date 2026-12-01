@@ -9,7 +9,7 @@
 #include "../../drivers/log/logging.hpp"
 #include "arch/x86_64/gdt.hpp"
 #include "arch/x86_64/percpu.hpp"
-#include "arch/x86_64/syscall_table.hpp"
+#include "kernel/syscall_table.hpp"
 
 extern "C" void syscall_entry();
 

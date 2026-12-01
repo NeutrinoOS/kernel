@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 #include "lib/mem.hpp"
 
 namespace {
@@ -74,16 +74,16 @@ const char* device_name(IdeDeviceId device) {
 }
 
 uint8_t io_read8(const IdeDeviceDescriptor& desc, uint16_t reg) {
-    return inb(desc.io_base + reg);
+    return platform::io::read8(desc.io_base + reg);
 }
 
 void io_write8(const IdeDeviceDescriptor& desc, uint16_t reg,
                uint8_t value) {
-    outb(desc.io_base + reg, value);
+    platform::io::write8(desc.io_base + reg, value);
 }
 
 void io_write_ctrl(const IdeDeviceDescriptor& desc, uint8_t value) {
-    outb(desc.ctrl_base, value);
+    platform::io::write8(desc.ctrl_base, value);
 }
 
 bool wait_not_busy(IdeDeviceId device, uint32_t timeout = 100000) {
@@ -113,12 +113,12 @@ bool wait_drq(IdeDeviceId device, uint32_t timeout = 100000) {
 
 void read_data(IdeDeviceId device, uint16_t* buffer, size_t words) {
     const auto& desc = device_desc(device);
-    insw(desc.io_base + ATA_REG_DATA, buffer, words);
+    platform::io::read16_string(desc.io_base + ATA_REG_DATA, buffer, words);
 }
 
 void write_data(IdeDeviceId device, const uint16_t* buffer, size_t words) {
     const auto& desc = device_desc(device);
-    outsw(desc.io_base + ATA_REG_DATA, buffer, words);
+    platform::io::write16_string(desc.io_base + ATA_REG_DATA, buffer, words);
 }
 
 void swap_bytes(char* dest, const uint16_t* src, size_t word_count) {
@@ -159,7 +159,7 @@ bool identify_device(IdeDeviceId device) {
     io_write_ctrl(desc, 0x02);  // disable interrupts
 
     io_write8(desc, ATA_REG_HDDEVSEL, desc.device_select);
-    io_wait();
+    platform::io::wait();
 
     io_write8(desc, ATA_REG_SECCOUNT0, 0);
     io_write8(desc, ATA_REG_LBA0, 0);
@@ -167,7 +167,7 @@ bool identify_device(IdeDeviceId device) {
     io_write8(desc, ATA_REG_LBA2, 0);
 
     io_write8(desc, ATA_REG_COMMAND, ATA_CMD_IDENTIFY);
-    io_wait();
+    platform::io::wait();
 
     status = io_read8(desc, ATA_REG_STATUS);
     if (status == 0) {
@@ -269,7 +269,7 @@ IdeStatus ide_read_sectors(IdeDeviceId device, uint32_t lba,
 
     io_write8(desc, ATA_REG_HDDEVSEL,
               select_lba_prefix(desc) | ((lba >> 24) & 0x0F));
-    io_wait();
+    platform::io::wait();
     io_write8(desc, ATA_REG_SECCOUNT0, sector_count);
     io_write8(desc, ATA_REG_LBA0, static_cast<uint8_t>(lba));
     io_write8(desc, ATA_REG_LBA1, static_cast<uint8_t>(lba >> 8));
@@ -327,7 +327,7 @@ IdeStatus ide_write_sectors(IdeDeviceId device, uint32_t lba,
 
     io_write8(desc, ATA_REG_HDDEVSEL,
               select_lba_prefix(desc) | ((lba >> 24) & 0x0F));
-    io_wait();
+    platform::io::wait();
     io_write8(desc, ATA_REG_SECCOUNT0, sector_count);
     io_write8(desc, ATA_REG_LBA0, static_cast<uint8_t>(lba));
     io_write8(desc, ATA_REG_LBA1, static_cast<uint8_t>(lba >> 8));

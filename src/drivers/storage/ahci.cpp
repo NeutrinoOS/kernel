@@ -1,10 +1,12 @@
 #include "drivers/storage/ahci.hpp"
+#include "platform/cpu.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/log/logging.hpp"
 #include "drivers/pci/pci.hpp"
 #include "kernel/memory/physical_allocator.hpp"
 #include "lib/mem.hpp"
+#include "kernel/time.hpp"
 
 namespace ahci {
 
@@ -188,7 +190,7 @@ uint64_t align_up_u64(uint64_t value, uint64_t alignment) {
 }
 
 void cpu_relax() {
-    asm volatile("pause");
+    platform::cpu::relax();
 }
 
 void lock_device(DeviceState& device) {
@@ -308,7 +310,7 @@ void start_port(volatile HbaPort& port) {
     port.cmd |= kPortCmdSt;
 }
 
-bool port_has_sata_device(const volatile HbaPort& port) {
+bool port_has_active_link(const volatile HbaPort& port) {
     uint32_t ssts = port.ssts;
     uint32_t det = ssts & kPortSstsDetMask;
     uint32_t ipm = ssts & kPortSstsIpmMask;
@@ -318,7 +320,7 @@ bool port_has_sata_device(const volatile HbaPort& port) {
     if (ipm != kPortSstsIpmActive) {
         return false;
     }
-    return port.sig == kPortSigAta;
+    return true;
 }
 
 void swap_bytes(char* dest, const uint16_t* src, size_t word_count) {
@@ -370,7 +372,7 @@ bool build_prdt(HbaCommandTable& table,
         }
 
         uint64_t phys = 0;
-        if (!paging_resolve_cr3(paging_kernel_cr3(), virt, phys)) {
+        if (!paging_resolve_in_address_space(paging_kernel_address_space(), virt, phys)) {
             return false;
         }
 
@@ -457,9 +459,13 @@ bool issue_command(DeviceState& device,
     fis->countl = static_cast<uint8_t>(sector_count);
     fis->counth = static_cast<uint8_t>(sector_count >> 8);
 
+    // Publish descriptors and write buffers before the device can fetch them.
+    platform::cpu::memory_barrier();
     port.ci = 1u;
     for (uint32_t spins = 0; spins < 4000000; ++spins) {
         if ((port.ci & 1u) == 0) {
+            // Make completed DMA reads visible before callers consume data.
+            platform::cpu::memory_barrier();
             if ((port.is & kPortIsTfes) != 0) {
                 log_message(LogLevel::Warn,
                             "AHCI: %s failed lba=%llu count=%u tfd=%08x is=%08x serr=%08x sact=%08x",
@@ -545,6 +551,21 @@ bool init_device(DeviceState& device) {
     port.serr = 0xFFFFFFFFu;
 
     start_port(port);
+
+    // PxSIG is populated by the initial device-to-host FIS. Firmware need
+    // not have enabled FIS reception, so it is invalid until our own receive
+    // area is installed and the port is started.
+    const uint64_t signature_start = timekeeping::nanoseconds_since_boot();
+    while (port.sig != kPortSigAta) {
+        if ((port.sig != 0 && port.sig != 0xffffffffu) ||
+            timekeeping::nanoseconds_since_boot() - signature_start >= 100000000ull) {
+            log_message(LogLevel::Warn, "AHCI: port %u has unsupported signature %08x",
+                        static_cast<unsigned int>(device.port_index), port.sig);
+            stop_port(port);
+            return false;
+        }
+        cpu_relax();
+    }
 
     if (!issue_command(device,
                        kAtaCmdIdentify,
@@ -673,7 +694,9 @@ void probe_controller(const pci::PciDevice& pci_device) {
         }
 
         volatile HbaPort& port = abar->ports[port_index];
-        if (!port_has_sata_device(port)) {
+        log_message(LogLevel::Debug, "AHCI: port %u link=%08x signature=%08x",
+                    static_cast<unsigned int>(port_index), port.ssts, port.sig);
+        if (!port_has_active_link(port)) {
             continue;
         }
 

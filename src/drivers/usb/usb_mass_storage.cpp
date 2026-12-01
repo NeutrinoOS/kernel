@@ -1,4 +1,5 @@
 #include "usb_mass_storage.hpp"
+#include "platform/cpu.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -81,7 +82,7 @@ size_t g_device_count = 0;
 constexpr IdentifyInfo kEmptyIdentifyInfo = {false, "", "", 0, 0, false};
 
 void cpu_relax() {
-    asm volatile("pause");
+        platform::cpu::relax();
 }
 
 void lock_device(DeviceState& device) {

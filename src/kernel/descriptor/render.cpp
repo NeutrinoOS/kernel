@@ -6,7 +6,7 @@
 #include "../sync.hpp"
 #include "../vm.hpp"
 #include "../work.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "neutrino_render.hpp"
 
 namespace descriptor::render_descriptor {
@@ -63,25 +63,25 @@ void release_context(Context& c) {
 bool map_user(process::Task& p, Context& c, size_t bi) {
     Buffer& b = c.buffers[bi];
     vm::Region r =
-        vm::reserve_user_region(p.cr3, b.bytes, vm::MappingKind::Device);
+        vm::reserve_user_region(p.address_space, b.bytes, vm::MappingKind::Device);
     if (!r.base || r.length != b.bytes) return false;
     for (size_t i = 0; i < b.count; i++)
-        if (!paging_map_page_cr3(
-                p.cr3, r.base + i * kPage, b.pages[i],
+        if (!paging_map_page_in_address_space(
+                p.address_space, r.base + i * kPage, b.pages[i],
                 PAGE_FLAG_USER | PAGE_FLAG_WRITE | PAGE_FLAG_NO_EXECUTE)) {
             for (size_t j = 0; j < i; j++) {
                 uint64_t x = 0;
-                (void)paging_unmap_page_cr3(p.cr3, r.base + j * kPage, x);
+                (void)paging_unmap_page_in_address_space(p.address_space, r.base + j * kPage, x);
             }
-            vm::release_external_region(p.cr3, r);
+            vm::release_external_region(p.address_space, r);
             return false;
         }
-    if (!vm::mark_region_resident(p.cr3, r, b.count)) {
+    if (!vm::mark_region_resident(p.address_space, r, b.count)) {
         for (size_t i = 0; i < b.count; i++) {
             uint64_t x = 0;
-            (void)paging_unmap_page_cr3(p.cr3, r.base + i * kPage, x);
+            (void)paging_unmap_page_in_address_space(p.address_space, r.base + i * kPage, x);
         }
-        vm::release_external_region(p.cr3, r);
+        vm::release_external_region(p.address_space, r);
         return false;
     }
     b.user = r.base;
@@ -355,10 +355,10 @@ int set(DescriptorEntry& e, uint32_t prop, const void* in, size_t n) {
             Buffer& b = c->buffers[i];
             for (size_t p = 0; p < b.count; p++) {
                 uint64_t x = 0;
-                (void)paging_unmap_page_cr3(c->owner->cr3, b.user + p * kPage,
+                (void)paging_unmap_page_in_address_space(c->owner->address_space, b.user + p * kPage,
                                             x);
             }
-            vm::release_external_region(c->owner->cr3, {b.user, b.bytes});
+            vm::release_external_region(c->owner->address_space, {b.user, b.bytes});
             release_buffer(*c, i);
             r = 0;
         }
@@ -390,10 +390,10 @@ void close(DescriptorEntry& e) {
             if (!b.used) continue;
             for (size_t i = 0; i < b.count; i++) {
                 uint64_t x = 0;
-                (void)paging_unmap_page_cr3(c->owner->cr3, b.user + i * kPage,
+                (void)paging_unmap_page_in_address_space(c->owner->address_space, b.user + i * kPage,
                                             x);
             }
-            vm::release_external_region(c->owner->cr3, {b.user, b.bytes});
+            vm::release_external_region(c->owner->address_space, {b.user, b.bytes});
             b.user = 0;
         }
         if (!c->jobs) release_context(*c);

@@ -65,7 +65,7 @@ inline size_t min_size(size_t a, size_t b) {
 uint64_t lock_pipe(Pipe& pipe) {
     uint64_t flags = sync::disable_interrupts();
     while (__atomic_test_and_set(&pipe.lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
     return flags;
 }
@@ -96,7 +96,7 @@ bool lock_endpoint_pipe(PipeEndpoint* endpoint,
 
     Pipe* pipe = endpoint->pipe;
     while (__atomic_test_and_set(&pipe->lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
     // Lifecycle is pinned by the pipe lock before the pool lock is released.
     g_pipe_pool_lock.unlock();
@@ -268,7 +268,7 @@ int64_t pipe_copy_out_to_user(Pipe& pipe,
                               process::Task& proc,
                               uint64_t user_address,
                               size_t max_bytes) {
-    if (user_address == 0 || proc.cr3 == 0) {
+    if (user_address == 0 || proc.address_space == 0) {
         return -1;
     }
     size_t copied = 0;
@@ -276,7 +276,7 @@ int64_t pipe_copy_out_to_user(Pipe& pipe,
         size_t chunk = min_size(
             min_size(max_bytes - copied, pipe.count),
             kPipeBufferSize - pipe.head);
-        if (!vm::copy_to_user(proc.cr3,
+        if (!vm::copy_to_user(proc.address_space,
                               user_address + copied,
                               pipe.buffer + pipe.head,
                               chunk)) {
@@ -293,7 +293,7 @@ int64_t pipe_copy_in_from_user(Pipe& pipe,
                                process::Task& proc,
                                uint64_t user_address,
                                size_t max_bytes) {
-    if (user_address == 0 || proc.cr3 == 0) {
+    if (user_address == 0 || proc.address_space == 0) {
         return -1;
     }
     size_t copied = 0;
@@ -302,7 +302,7 @@ int64_t pipe_copy_in_from_user(Pipe& pipe,
         size_t chunk = min_size(
             min_size(max_bytes - copied, space),
             kPipeBufferSize - pipe.tail);
-        if (!vm::copy_from_user(proc.cr3,
+        if (!vm::copy_from_user(proc.address_space,
                                 pipe.buffer + pipe.tail,
                                 user_address + copied,
                                 chunk)) {

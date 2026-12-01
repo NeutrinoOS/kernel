@@ -1,8 +1,8 @@
 #pragma once
 
-#include "arch/x86_64/isr.hpp"
-#include "arch/x86_64/syscall.hpp"
-#include "arch/x86_64/percpu.hpp"
+#include "platform/interrupts.hpp"
+#include "platform/syscalls.hpp"
+#include "platform/percpu.hpp"
 #include "process.hpp"
 
 namespace scheduler {

@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 #include "drivers/log/logging.hpp"
 #include "drivers/sensors/sensor.hpp"
 #include "kernel/sync.hpp"
@@ -32,20 +32,20 @@ Adapter g_adapter{};
 bool g_initialized = false;
 
 void config_write(uint16_t port, uint8_t reg, uint8_t value) {
-    outb(port, reg);
-    outb(static_cast<uint16_t>(port + 1), value);
+    platform::io::write8(port, reg);
+    platform::io::write8(static_cast<uint16_t>(port + 1), value);
 }
 
 uint8_t config_read(uint16_t port, uint8_t reg) {
-    outb(port, reg);
-    return inb(static_cast<uint16_t>(port + 1));
+    platform::io::write8(port, reg);
+    return platform::io::read8(static_cast<uint16_t>(port + 1));
 }
 
 void enter_config(uint16_t port) {
-    outb(port, 0x87);
-    outb(port, 0x01);
-    outb(port, 0x55);
-    outb(port, port == 0x4e ? 0xaa : 0x55);
+    platform::io::write8(port, 0x87);
+    platform::io::write8(port, 0x01);
+    platform::io::write8(port, 0x55);
+    platform::io::write8(port, port == 0x4e ? 0xaa : 0x55);
 }
 
 void leave_config(uint16_t port) {
@@ -84,8 +84,8 @@ uint8_t voltage_lsb_mv(uint16_t id) {
 
 uint8_t runtime_read(Adapter& adapter, uint8_t reg) {
     sync::IrqLockGuard guard(adapter.io_lock);
-    outb(static_cast<uint16_t>(adapter.base + 5), reg);
-    return inb(static_cast<uint16_t>(adapter.base + 6));
+    platform::io::write8(static_cast<uint16_t>(adapter.base + 5), reg);
+    return platform::io::read8(static_cast<uint16_t>(adapter.base + 6));
 }
 
 bool read_temperature(void* context, int64_t& value) {

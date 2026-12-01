@@ -3,8 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/cpu_features.hpp"
-#include "arch/x86_64/syscall.hpp"
+#include "platform/features.hpp"
+#include "platform/syscalls.hpp"
 #include "descriptor.hpp"
 #include "fs/vfs.hpp"
 #include "path_util.hpp"
@@ -123,8 +123,8 @@ struct Task {
     uint32_t tid;
     uint32_t pid;
     State state;
-    uint64_t cr3;
-    AddressSpace* address_space;
+    AddressSpaceHandle address_space;
+    AddressSpace* address_space_owner;
     ProcessResources* resources;
     uint64_t fs_base;
     uint64_t user_ip;
@@ -280,5 +280,9 @@ bool consume_wait_result(Task& proc, int64_t& out_result);
 void defer_reclaim(Task& proc);
 void reap_deferred();
 void reclaim(Task& proc);
+
+// Shared demand-paging and automatic stack-growth policy for user faults.
+bool handle_user_page_fault(uint64_t address, bool write, bool execute,
+                            uint64_t user_stack_pointer);
 
 }  // namespace process

@@ -1,6 +1,7 @@
 #include "../descriptor.hpp"
+#include "platform/cpu.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "../../drivers/log/logging.hpp"
 #include "../../lib/mem.hpp"
 #include "../process.hpp"
@@ -39,7 +40,7 @@ volatile int g_segments_lock = 0;
 
 void lock_segments() {
     while (__atomic_test_and_set(&g_segments_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -109,12 +110,12 @@ bool map_segment_into_process(SharedSegment& segment,
     if (segment.length == 0 || segment.page_count == 0) {
         return false;
     }
-    if (proc.cr3 == 0) {
+    if (proc.address_space == 0) {
         return false;
     }
     if (mapping.region.base == 0 || mapping.region.length == 0) {
         mapping.region = vm::reserve_user_region(
-            proc.cr3,
+            proc.address_space,
             segment.length,
             vm::MappingKind::Shared);
         if (mapping.region.base == 0 || mapping.region.length < segment.length) {
@@ -125,7 +126,7 @@ bool map_segment_into_process(SharedSegment& segment,
     for (size_t i = 0; i < segment.page_count; ++i) {
         uint64_t virt = mapping.region.base + (i * kPageSize);
         uint64_t phys = segment.pages[i];
-        if (!paging_map_page_cr3(proc.cr3,
+        if (!paging_map_page_in_address_space(proc.address_space,
                                  virt,
                                  phys,
                                  PAGE_FLAG_WRITE | PAGE_FLAG_USER |
@@ -137,27 +138,27 @@ bool map_segment_into_process(SharedSegment& segment,
                         static_cast<unsigned long long>(phys));
             for (size_t rollback = 0; rollback < i; ++rollback) {
                 uint64_t ignored = 0;
-                (void)paging_unmap_page_cr3(
-                    proc.cr3,
+                (void)paging_unmap_page_in_address_space(
+                    proc.address_space,
                     mapping.region.base + (rollback * kPageSize),
                     ignored);
             }
-            vm::release_external_region(proc.cr3, mapping.region);
+            vm::release_external_region(proc.address_space, mapping.region);
             mapping.region = vm::Region{0, 0};
             return false;
         }
     }
-    if (!vm::mark_region_resident(proc.cr3,
+    if (!vm::mark_region_resident(proc.address_space,
                                   mapping.region,
                                   segment.page_count)) {
         for (size_t i = 0; i < segment.page_count; ++i) {
             uint64_t ignored = 0;
-            (void)paging_unmap_page_cr3(
-                proc.cr3,
+            (void)paging_unmap_page_in_address_space(
+                proc.address_space,
                 mapping.region.base + (i * kPageSize),
                 ignored);
         }
-        vm::release_external_region(proc.cr3, mapping.region);
+        vm::release_external_region(proc.address_space, mapping.region);
         mapping.region = vm::Region{0, 0};
         return false;
     }
@@ -167,15 +168,15 @@ bool map_segment_into_process(SharedSegment& segment,
 void unmap_segment_from_process(SharedSegment& segment,
                                 process::Task& proc,
                                 SegmentMapping& mapping) {
-    if (mapping.region.base == 0 || segment.page_count == 0 || proc.cr3 == 0) {
+    if (mapping.region.base == 0 || segment.page_count == 0 || proc.address_space == 0) {
         return;
     }
     for (size_t i = 0; i < segment.page_count; ++i) {
         uint64_t virt = mapping.region.base + (i * kPageSize);
         uint64_t phys = 0;
-        paging_unmap_page_cr3(proc.cr3, virt, phys);
+        paging_unmap_page_in_address_space(proc.address_space, virt, phys);
     }
-    vm::release_external_region(proc.cr3, mapping.region);
+    vm::release_external_region(proc.address_space, mapping.region);
 }
 
 void release_segment_pages(SharedSegment& segment) {
@@ -261,11 +262,11 @@ int64_t shared_memory_read(process::Task&,
         return 0;
     }
     process::Task* proc = process::current();
-    if (proc == nullptr || proc->cr3 == 0 ||
+    if (proc == nullptr || proc->address_space == 0 ||
         !vm::is_user_range(user_address, to_copy)) {
         return -1;
     }
-    if (!vm::copy_to_user(proc->cr3,
+    if (!vm::copy_to_user(proc->address_space,
                           user_address,
                           reinterpret_cast<const void*>(mapping->region.base + offset),
                           static_cast<size_t>(to_copy))) {
@@ -296,10 +297,10 @@ int64_t shared_memory_write(process::Task& proc,
     if (to_copy == 0) {
         return 0;
     }
-    if (proc.cr3 == 0 || !vm::is_user_range(user_address, to_copy)) {
+    if (proc.address_space == 0 || !vm::is_user_range(user_address, to_copy)) {
         return -1;
     }
-    if (!vm::copy_from_user(proc.cr3,
+    if (!vm::copy_from_user(proc.address_space,
                             reinterpret_cast<void*>(mapping->region.base + offset),
                             user_address,
                             static_cast<size_t>(to_copy))) {
@@ -326,7 +327,7 @@ int shared_memory_get_property(DescriptorEntry& entry,
             return -1;
         }
         process::Task* proc = process::current();
-        if (proc == nullptr || proc->cr3 == 0) {
+        if (proc == nullptr || proc->address_space == 0) {
             return -1;
         }
         auto* mapping = static_cast<SegmentMapping*>(entry.subsystem_data);
@@ -336,7 +337,7 @@ int shared_memory_get_property(DescriptorEntry& entry,
         descriptor_defs::SharedMemoryInfo info{};
         info.base = mapping->region.base;
         info.length = segment->length;
-        if (!vm::copy_to_user(proc->cr3,
+        if (!vm::copy_to_user(proc->address_space,
                               reinterpret_cast<uint64_t>(out),
                               &info,
                               sizeof(info))) {
@@ -390,7 +391,7 @@ bool open_shared_memory(process::Task& proc,
     }
     const char* user_name = reinterpret_cast<const char*>(name_ptr);
     char name_buffer[kMaxNameLength];
-    if (!vm::copy_user_string(proc.cr3,
+    if (!vm::copy_user_string(proc.address_space,
                               user_name,
                               name_buffer,
                               sizeof(name_buffer))) {

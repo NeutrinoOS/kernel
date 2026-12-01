@@ -1,7 +1,8 @@
 #include "acpi.hpp"
+#include "platform/cpu.hpp"
 
-#include "arch/x86_64/io.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/io.hpp"
+#include "platform/memory.hpp"
 #include "drivers/limine/limine_requests.hpp"
 #include "drivers/log/logging.hpp"
 #include "drivers/pci/pci.hpp"
@@ -89,7 +90,7 @@ extern "C" void* uacpi_kernel_map(uacpi_phys_addr address, uacpi_size length) {
         uint64_t resolved_phys = 0;
         // Normal RAM (including ACPI tables) is already present through the
         // HHDM. Device-backed OperationRegions are not, so add a UC mapping.
-        if (!paging_resolve_cr3(paging_kernel_cr3(), virt, resolved_phys)) {
+        if (!paging_resolve_in_address_space(paging_kernel_address_space(), virt, resolved_phys)) {
             const uint64_t flags = PAGE_FLAG_WRITE | PAGE_FLAG_CACHE_DISABLE |
                                    PAGE_FLAG_WRITE_THROUGH | PAGE_FLAG_NO_EXECUTE;
             if (!paging_map_page(virt, phys, flags)) return UACPI_MAP_FAILED;
@@ -128,12 +129,12 @@ extern "C" uacpi_u64 uacpi_kernel_get_nanoseconds_since_boot() {
     return timekeeping::nanoseconds_since_boot();
 }
 extern "C" void uacpi_kernel_stall(uacpi_u8 usec) {
-    for (uint32_t i = 0; i < static_cast<uint32_t>(usec) * 200u; ++i) asm volatile("pause");
+    for (uint32_t i = 0; i < static_cast<uint32_t>(usec) * 200u; ++i) platform::cpu::relax();
 }
 extern "C" void uacpi_kernel_sleep(uacpi_u64 msec) {
     uint64_t start = timekeeping::nanoseconds_since_boot();
     uint64_t duration = msec * 1000000ull;
-    while (timekeeping::nanoseconds_since_boot() - start < duration) asm volatile("pause");
+    while (timekeeping::nanoseconds_since_boot() - start < duration) platform::cpu::relax();
 }
 
 extern "C" uacpi_handle uacpi_kernel_create_mutex() {
@@ -148,7 +149,7 @@ extern "C" uacpi_status uacpi_kernel_acquire_mutex(uacpi_handle handle, uacpi_u1
     do {
         if (mutex->lock.try_lock()) return UACPI_STATUS_OK;
         if (timeout == 0 || timed_out(start, timeout)) return UACPI_STATUS_TIMEOUT;
-        asm volatile("pause");
+        platform::cpu::relax();
     } while (true);
 }
 extern "C" void uacpi_kernel_release_mutex(uacpi_handle handle) {
@@ -171,7 +172,7 @@ extern "C" uacpi_bool uacpi_kernel_wait_for_event(uacpi_handle handle, uacpi_u16
                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return UACPI_TRUE;
         }
         if (timed_out(start, timeout)) return UACPI_FALSE;
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 extern "C" void uacpi_kernel_signal_event(uacpi_handle handle) {
@@ -221,12 +222,12 @@ PCI_ACCESS(32, uacpi_u32)
 extern "C" uacpi_status uacpi_kernel_io_map(uacpi_io_addr base, uacpi_size, uacpi_handle* out) { if (!out || base > 0xFFFF) return UACPI_STATUS_INVALID_ARGUMENT; *out=reinterpret_cast<void*>(static_cast<uintptr_t>(base)); return UACPI_STATUS_OK; }
 extern "C" void uacpi_kernel_io_unmap(uacpi_handle) {}
 static uint16_t io_port(uacpi_handle h, uacpi_size o) { return static_cast<uint16_t>(reinterpret_cast<uintptr_t>(h) + o); }
-extern "C" uacpi_status uacpi_kernel_io_read8(uacpi_handle h,uacpi_size o,uacpi_u8* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=inb(io_port(h,o)); return UACPI_STATUS_OK; }
-extern "C" uacpi_status uacpi_kernel_io_read16(uacpi_handle h,uacpi_size o,uacpi_u16* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=inw(io_port(h,o)); return UACPI_STATUS_OK; }
-extern "C" uacpi_status uacpi_kernel_io_read32(uacpi_handle h,uacpi_size o,uacpi_u32* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=inl(io_port(h,o)); return UACPI_STATUS_OK; }
-extern "C" uacpi_status uacpi_kernel_io_write8(uacpi_handle h,uacpi_size o,uacpi_u8 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; outb(io_port(h,o),v); return UACPI_STATUS_OK; }
-extern "C" uacpi_status uacpi_kernel_io_write16(uacpi_handle h,uacpi_size o,uacpi_u16 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; outw(io_port(h,o),v); return UACPI_STATUS_OK; }
-extern "C" uacpi_status uacpi_kernel_io_write32(uacpi_handle h,uacpi_size o,uacpi_u32 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; outl(io_port(h,o),v); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_read8(uacpi_handle h,uacpi_size o,uacpi_u8* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=platform::io::read8(io_port(h,o)); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_read16(uacpi_handle h,uacpi_size o,uacpi_u16* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=platform::io::read16(io_port(h,o)); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_read32(uacpi_handle h,uacpi_size o,uacpi_u32* v) { if(!h||!v) return UACPI_STATUS_INVALID_ARGUMENT; *v=platform::io::read32(io_port(h,o)); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_write8(uacpi_handle h,uacpi_size o,uacpi_u8 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; platform::io::write8(io_port(h,o),v); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_write16(uacpi_handle h,uacpi_size o,uacpi_u16 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; platform::io::write16(io_port(h,o),v); return UACPI_STATUS_OK; }
+extern "C" uacpi_status uacpi_kernel_io_write32(uacpi_handle h,uacpi_size o,uacpi_u32 v) { if(!h) return UACPI_STATUS_INVALID_ARGUMENT; platform::io::write32(io_port(h,o),v); return UACPI_STATUS_OK; }
 
 extern "C" uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interrupt_handler handler, uacpi_handle context, uacpi_handle* out) {
     if (irq >= 16 || handler == nullptr || out == nullptr || g_interrupts[irq] != nullptr) return UACPI_STATUS_INVALID_ARGUMENT;

@@ -7,7 +7,7 @@
 #include "../process.hpp"
 #include "../sync.hpp"
 #include "../vm.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/display_accel.hpp"
 #include "neutrino_drm.hpp"
 
@@ -378,12 +378,12 @@ bool copy_rect_to_hardware(const FramebufferSlot& slot,
 bool map_slot_into_process(process::Task& proc,
                            FramebufferSlot& slot,
                            uint64_t& out_base) {
-    if (proc.cr3 == 0 || slot.physical_page_count == 0 ||
+    if (proc.address_space == 0 || slot.physical_page_count == 0 ||
         slot.buffer_bytes == 0) {
         return false;
     }
     vm::Region region = vm::reserve_user_region(
-        proc.cr3,
+        proc.address_space,
         slot.buffer_bytes,
         vm::MappingKind::Device);
     if (region.base == 0 || region.length == 0) {
@@ -404,14 +404,14 @@ bool map_slot_into_process(process::Task& proc,
             for (uint64_t rollback = 0; rollback < offset;
                  rollback += kPageSize) {
                 uint64_t freed = 0;
-                (void)paging_unmap_page_cr3(
-                    proc.cr3, base + rollback, freed);
+                (void)paging_unmap_page_in_address_space(
+                    proc.address_space, base + rollback, freed);
             }
-            vm::release_external_region(proc.cr3, region);
+            vm::release_external_region(proc.address_space, region);
             return false;
         }
         uint64_t phys = slot.physical_pages[page];
-        if (!paging_map_page_cr3(proc.cr3,
+        if (!paging_map_page_in_address_space(proc.address_space,
                                  base + offset,
                                  phys,
                                  flags)) {
@@ -423,13 +423,13 @@ bool map_slot_into_process(process::Task& proc,
                 slot.physical_page_count);
             for (uint64_t rollback = 0; rollback < offset; rollback += kPageSize) {
                 uint64_t freed = 0;
-                paging_unmap_page_cr3(proc.cr3, base + rollback, freed);
+                paging_unmap_page_in_address_space(proc.address_space, base + rollback, freed);
             }
-            vm::release_external_region(proc.cr3, region);
+            vm::release_external_region(proc.address_space, region);
             return false;
         }
     }
-    if (!vm::mark_region_resident(proc.cr3,
+    if (!vm::mark_region_resident(proc.address_space,
                                   region,
                                   static_cast<size_t>(total / kPageSize))) {
         log_message(
@@ -439,9 +439,9 @@ bool map_slot_into_process(process::Task& proc,
             slot.physical_page_count);
         for (uint64_t offset = 0; offset < total; offset += kPageSize) {
             uint64_t ignored = 0;
-            (void)paging_unmap_page_cr3(proc.cr3, base + offset, ignored);
+            (void)paging_unmap_page_in_address_space(proc.address_space, base + offset, ignored);
         }
-        vm::release_external_region(proc.cr3, region);
+        vm::release_external_region(proc.address_space, region);
         return false;
     }
     out_base = base;
@@ -621,12 +621,12 @@ void framebuffer_close(DescriptorEntry& entry) {
             for (uint64_t offset = 0; offset < slot->buffer_bytes;
                  offset += kPageSize) {
                 uint64_t ignored = 0;
-                (void)paging_unmap_page_cr3(owner->cr3,
+                (void)paging_unmap_page_in_address_space(owner->address_space,
                                             base + offset,
                                             ignored);
             }
             vm::release_external_region(
-                owner->cr3,
+                owner->address_space,
                 vm::Region{base, slot->buffer_bytes});
         }
         uint32_t open_count =

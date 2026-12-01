@@ -1,8 +1,13 @@
 #include "pci.hpp"
 
-#include "arch/x86_64/io.hpp"
+#include "platform/hardware.hpp"
+#include "platform/io.hpp"
+#include "platform/memory.hpp"
 #include "drivers/log/logging.hpp"
 #include "kernel/sync.hpp"
+
+#include <uacpi/acpi.h>
+#include <uacpi/tables.h>
 
 namespace {
 
@@ -11,11 +16,21 @@ constexpr uint16_t kConfigDataPort = 0xCFC;
 constexpr size_t kMaxDeviceCount = 256;
 constexpr uint16_t kStatusCapabilitiesList = 1u << 4;
 constexpr uint8_t kMsiCapabilityId = 0x05;
+constexpr size_t kMaxEcamRanges = 8;
+constexpr uint64_t kPageSize = 0x1000;
+
+struct EcamRange {
+    uint64_t physical_base;
+    uint8_t start_bus;
+    uint8_t end_bus;
+};
 
 pci::PciDevice g_devices[kMaxDeviceCount];
 size_t g_device_count = 0;
 bool g_initialized = false;
 sync::SpinLock g_config_lock;
+EcamRange g_ecam_ranges[kMaxEcamRanges]{};
+size_t g_ecam_range_count = 0;
 
 struct ProgIfDescriptor {
     uint8_t value;
@@ -246,6 +261,86 @@ uint32_t build_config_address(uint8_t bus,
            aligned_offset;
 }
 
+bool initialize_ecam() {
+    g_ecam_range_count = 0;
+    uacpi_table table{};
+    if (uacpi_table_find_by_signature(ACPI_MCFG_SIGNATURE, &table) !=
+            UACPI_STATUS_OK ||
+        table.ptr == nullptr) {
+        return false;
+    }
+
+    const auto* mcfg = reinterpret_cast<const acpi_mcfg*>(table.ptr);
+    if (mcfg->hdr.length >= sizeof(acpi_mcfg)) {
+        const size_t entry_count =
+            (mcfg->hdr.length - sizeof(acpi_mcfg)) /
+            sizeof(acpi_mcfg_allocation);
+        for (size_t index = 0;
+             index < entry_count && g_ecam_range_count < kMaxEcamRanges;
+             ++index) {
+            const acpi_mcfg_allocation& allocation = mcfg->entries[index];
+            // The public PCI API currently addresses segment zero. Preserve
+            // other segment entries for a future segment-aware API instead of
+            // silently aliasing them into segment zero.
+            if (allocation.segment != 0 || allocation.address == 0 ||
+                allocation.start_bus > allocation.end_bus) {
+                continue;
+            }
+            g_ecam_ranges[g_ecam_range_count++] = {
+                allocation.address,
+                allocation.start_bus,
+                allocation.end_bus,
+            };
+        }
+    }
+    (void)uacpi_table_unref(&table);
+    return g_ecam_range_count != 0;
+}
+
+const EcamRange* ecam_range_for_bus(uint8_t bus) {
+    for (size_t index = 0; index < g_ecam_range_count; ++index) {
+        const EcamRange& range = g_ecam_ranges[index];
+        if (bus >= range.start_bus && bus <= range.end_bus) {
+            return &range;
+        }
+    }
+    return nullptr;
+}
+
+volatile uint32_t* ecam_register(uint8_t bus,
+                                 uint8_t slot,
+                                 uint8_t function,
+                                 uint8_t offset) {
+    const EcamRange* range = ecam_range_for_bus(bus);
+    if (range == nullptr) return nullptr;
+
+    const uint64_t physical = range->physical_base +
+        (static_cast<uint64_t>(bus - range->start_bus) << 20) +
+        (static_cast<uint64_t>(slot) << 15) +
+        (static_cast<uint64_t>(function) << 12) +
+        static_cast<uint64_t>(offset & 0xfcu);
+    const uint64_t page_physical = physical & ~(kPageSize - 1);
+    const uint64_t page_virtual = paging_hhdm_offset() + page_physical;
+    uint64_t mapped_physical = 0;
+    uint64_t mapped_flags = 0;
+    const bool correctly_mapped =
+        paging_resolve_in_address_space(paging_kernel_address_space(), page_virtual,
+                           mapped_physical) &&
+        mapped_physical == page_physical &&
+        paging_flags_in_address_space(paging_kernel_address_space(), page_virtual, mapped_flags) &&
+        (mapped_flags & PAGE_FLAG_CACHE_DISABLE) != 0;
+    if (!correctly_mapped) {
+        const uint64_t flags = PAGE_FLAG_WRITE | PAGE_FLAG_CACHE_DISABLE |
+                               PAGE_FLAG_WRITE_THROUGH |
+                               PAGE_FLAG_NO_EXECUTE;
+        if (!paging_map_page(page_virtual, page_physical, flags)) {
+            return nullptr;
+        }
+    }
+    return reinterpret_cast<volatile uint32_t*>(
+        paging_hhdm_offset() + physical);
+}
+
 void register_device(const pci::PciDevice& info) {
     if (g_device_count >= kMaxDeviceCount) {
         log_message(LogLevel::Warn,
@@ -260,9 +355,14 @@ uint32_t read_config32_raw(uint8_t bus,
                            uint8_t slot,
                            uint8_t function,
                            uint8_t offset) {
+    if constexpr (!platform::hardware::legacy_pc) {
+        volatile uint32_t* reg =
+            ecam_register(bus, slot, function, offset);
+        return reg != nullptr ? *reg : UINT32_MAX;
+    }
     uint32_t config_address = build_config_address(bus, slot, function, offset);
-    outl(kConfigAddressPort, config_address);
-    return inl(kConfigDataPort);
+    platform::io::write32(kConfigAddressPort, config_address);
+    return platform::io::read32(kConfigDataPort);
 }
 
 void write_config32_raw(uint8_t bus,
@@ -270,9 +370,15 @@ void write_config32_raw(uint8_t bus,
                         uint8_t function,
                         uint8_t offset,
                         uint32_t value) {
+    if constexpr (!platform::hardware::legacy_pc) {
+        volatile uint32_t* reg =
+            ecam_register(bus, slot, function, offset);
+        if (reg != nullptr) *reg = value;
+        return;
+    }
     uint32_t config_address = build_config_address(bus, slot, function, offset);
-    outl(kConfigAddressPort, config_address);
-    outl(kConfigDataPort, value);
+    platform::io::write32(kConfigAddressPort, config_address);
+    platform::io::write32(kConfigDataPort, value);
 }
 
 uint16_t read_config16_raw(uint8_t bus,
@@ -352,15 +458,15 @@ void enumerate_function(uint8_t bus, uint8_t slot, uint8_t function) {
                 static_cast<unsigned int>(info.bus),
                 static_cast<unsigned int>(info.slot),
                 static_cast<unsigned int>(info.function),
-                static_cast<unsigned int>(info.vendor),
-                static_cast<unsigned int>(info.device),
+                static_cast<unsigned long long>(info.vendor),
+                static_cast<unsigned long long>(info.device),
                 static_cast<unsigned int>(info.class_code),
                 static_cast<unsigned int>(info.subclass),
                 static_cast<unsigned int>(info.prog_if),
                 class_str,
                 subclass_str,
                 prog_if_str,
-                static_cast<unsigned int>(info.revision));
+                static_cast<unsigned long long>(info.revision));
 }
 
 void enumerate_bus(uint8_t bus) {
@@ -387,6 +493,19 @@ void enumerate_bus(uint8_t bus) {
 }
 
 void enumerate_all_buses() {
+    if constexpr (!platform::hardware::legacy_pc) {
+        for (size_t range_index = 0;
+             range_index < g_ecam_range_count;
+             ++range_index) {
+            const EcamRange& range = g_ecam_ranges[range_index];
+            for (uint16_t bus = range.start_bus;
+                 bus <= range.end_bus;
+                 ++bus) {
+                enumerate_bus(static_cast<uint8_t>(bus));
+            }
+        }
+        return;
+    }
     for (uint16_t bus = 0; bus < 256; ++bus) {
         enumerate_bus(static_cast<uint8_t>(bus));
     }
@@ -404,6 +523,18 @@ void init() {
 
     g_initialized = true;
     g_device_count = 0;
+
+    if constexpr (!platform::hardware::legacy_pc) {
+        if (!initialize_ecam()) {
+            log_message(LogLevel::Warn,
+                        "PCI: no usable segment-zero MCFG allocation");
+            return;
+        }
+        log_message(LogLevel::Info,
+                    "PCI: using %zu ECAM range%s",
+                    g_ecam_range_count,
+                    g_ecam_range_count == 1 ? "" : "s");
+    }
 
     log_message(LogLevel::Debug, "PCI: enumerating devices");
     enumerate_all_buses();

@@ -1,30 +1,31 @@
-#include "arch/x86_64/syscall_table.hpp"
+#include "syscall_table.hpp"
 
-#include "../../drivers/log/logging.hpp"
-#include "../../drivers/fs/block_cache.hpp"
-#include "../../drivers/fs/mount_manager.hpp"
-#include "../../drivers/driver_registry.hpp"
-#include "../../kernel/descriptor.hpp"
-#include "../../kernel/capabilities.hpp"
-#include "../../kernel/config.hpp"
-#include "../../kernel/file_io.hpp"
-#include "../../kernel/loader.hpp"
-#include "../../kernel/module.hpp"
-#include "../../kernel/process.hpp"
-#include "../../kernel/random.hpp"
-#include "../../kernel/path_util.hpp"
-#include "../../kernel/scheduler.hpp"
-#include "../../kernel/settings.hpp"
-#include "../../kernel/time.hpp"
-#include "../../kernel/vm.hpp"
-#include "../../fs/vfs.hpp"
-#include "../../lib/mem.hpp"
-#include "../../kernel/string_util.hpp"
-#include "../../kernel/sync.hpp"
-#include "../../kernel/users.hpp"
-#include "../../kernel/version.hpp"
-#include "arch/x86_64/percpu.hpp"
-#include "arch/x86_64/io.hpp"
+#include "drivers/log/logging.hpp"
+#include "drivers/fs/block_cache.hpp"
+#include "drivers/fs/mount_manager.hpp"
+#include "drivers/driver_registry.hpp"
+#include "descriptor.hpp"
+#include "capabilities.hpp"
+#include "config.hpp"
+#include "file_io.hpp"
+#include "loader.hpp"
+#include "module.hpp"
+#include "process.hpp"
+#include "random.hpp"
+#include "path_util.hpp"
+#include "scheduler.hpp"
+#include "settings.hpp"
+#include "time.hpp"
+#include "vm.hpp"
+#include "fs/vfs.hpp"
+#include "lib/mem.hpp"
+#include "string_util.hpp"
+#include "sync.hpp"
+#include "users.hpp"
+#include "version.hpp"
+#include "platform/cpu.hpp"
+#include "platform/hardware.hpp"
+#include "platform/io.hpp"
 
 namespace syscall {
 
@@ -169,30 +170,32 @@ constexpr uint64_t kProcessChildFlagStdioConfig = 1ull << 0;
 constexpr uint64_t kProcessSpawnFlagPrincipalConfig = 1ull << 1;
 
 [[noreturn]] void halt_forever() {
-    asm volatile("cli");
-    for (;;) {
-        asm volatile("hlt");
-    }
+    platform::cpu::halt();
 }
 
 void request_cpu_reset() {
     log_message(LogLevel::Info, "Shutdown: requesting CPU reset");
 
-    uint8_t port92 = inb(0x92);
-    outb(0x92, static_cast<uint8_t>(port92 | 0x01));
-    io_wait();
+    if constexpr (platform::hardware::legacy_pc) {
+        uint8_t port92 = platform::io::read8(0x92);
+        platform::io::write8(0x92, static_cast<uint8_t>(port92 | 0x01));
+        platform::io::wait();
 
-    outb(0xCF9, 0x02);
-    io_wait();
-    outb(0xCF9, 0x06);
-    io_wait();
+        platform::io::write8(0xCF9, 0x02);
+        platform::io::wait();
+        platform::io::write8(0xCF9, 0x06);
+        platform::io::wait();
 
-    for (uint32_t i = 0; i < 0x10000; ++i) {
-        if ((inb(0x64) & 0x02) == 0) {
-            outb(0x64, 0xFE);
-            break;
+        for (uint32_t i = 0; i < 0x10000; ++i) {
+            if ((platform::io::read8(0x64) & 0x02) == 0) {
+                platform::io::write8(0x64, 0xFE);
+                break;
+            }
+            platform::io::wait();
         }
-        io_wait();
+    } else {
+        log_message(LogLevel::Warn,
+                    "Shutdown: platform reset is not implemented");
     }
 }
 
@@ -205,7 +208,7 @@ uint64_t place_args_on_stack(process::Task& child, const char* args) {
     char arg_copy[kMaxArgBytes];
     process::Task* parent = process::current();
     if (parent == nullptr ||
-        !vm::copy_user_string(parent->cr3,
+        !vm::copy_user_string(parent->address_space,
                               args,
                               arg_copy,
                               sizeof(arg_copy))) {
@@ -220,12 +223,12 @@ uint64_t place_args_on_stack(process::Task& child, const char* args) {
         return 0;
     }
 
-    uint64_t target_cr3 = child.cr3;
-    if (target_cr3 == 0) {
+    AddressSpaceHandle target_address_space = child.address_space;
+    if (target_address_space == 0) {
         return 0;
     }
     constexpr size_t kArgRegionBytes = 512;
-    vm::Region arg_region = vm::allocate_user_region(target_cr3, kArgRegionBytes);
+    vm::Region arg_region = vm::allocate_user_region(target_address_space, kArgRegionBytes);
     if (arg_region.base == 0 || arg_region.length == 0) {
         log_message(LogLevel::Error,
                     "ExecArgs: allocate_user_region failed len=%zu",
@@ -237,7 +240,7 @@ uint64_t place_args_on_stack(process::Task& child, const char* args) {
     }
 
     uint64_t dest = arg_region.base;
-    if (!vm::copy_to_user(target_cr3, dest, arg_copy, len + 1)) {
+    if (!vm::copy_to_user(target_address_space, dest, arg_copy, len + 1)) {
         log_message(LogLevel::Error,
                     "ExecArgs: copy_to_user failed dest=%llx len=%zu",
                     static_cast<unsigned long long>(dest),
@@ -245,7 +248,7 @@ uint64_t place_args_on_stack(process::Task& child, const char* args) {
         return 0;
     }
     char verify_copy[kMaxArgBytes];
-    if (vm::copy_from_user(target_cr3, verify_copy, dest, len + 1)) {
+    if (vm::copy_from_user(target_address_space, verify_copy, dest, len + 1)) {
         verify_copy[len] = '\0';
     } else {
         log_message(LogLevel::Error,
@@ -260,7 +263,7 @@ bool mapping_within_limit(const process::Task& proc, size_t length) {
     if (proc.resources == nullptr || length == 0) {
         return false;
     }
-    vm::Usage usage = vm::usage(proc.cr3);
+    vm::Usage usage = vm::usage(proc.address_space);
     uint64_t limit = proc.resources->limits.max_virtual_bytes;
     return usage.virtual_bytes <= limit &&
            static_cast<uint64_t>(length) <= limit - usage.virtual_bytes;
@@ -293,9 +296,9 @@ bool mapping_flags_allowed(process::Task& proc,
                frame);
 }
 
-// Validate that all capability handles provided in user memory correspond to
-// tokens permitting the requested kind. r12: pointer to handles array in user
-// space, r13: number of handles. We cap the number to avoid large copies.
+// Validate that all capability handles provided in the architecture-defined
+// auxiliary ABI registers correspond to tokens permitting the requested kind.
+// Cap the number to avoid large copies from user memory.
 bool require_capability(process::Task& proc,
                         capabilities::CapabilityKind kind,
                         const syscall::SyscallFrame& frame) {
@@ -305,8 +308,8 @@ bool require_capability(process::Task& proc,
             kind)) {
         return true;
     }
-    const uint64_t* user_handles = reinterpret_cast<const uint64_t*>(frame.r12);
-    size_t count = static_cast<size_t>(frame.r13 & 0xFFFF);
+    const uint64_t* user_handles = reinterpret_cast<const uint64_t*>(syscall::capability_handles(frame));
+    size_t count = static_cast<size_t>(syscall::capability_handle_count(frame) & 0xFFFF);
     constexpr size_t kMaxHandles = 8;
     if (count > kMaxHandles) {
         count = kMaxHandles;
@@ -316,7 +319,7 @@ bool require_capability(process::Task& proc,
     }
 
     uint64_t local_handles[kMaxHandles];
-    if (!vm::copy_from_user(proc.cr3,
+    if (!vm::copy_from_user(proc.address_space,
                             local_handles,
                             reinterpret_cast<uint64_t>(user_handles),
                             count * sizeof(uint64_t))) {
@@ -357,13 +360,13 @@ bool prepare_spawn_config(process::Task& parent,
     }
 
     auto* config_user =
-        reinterpret_cast<const ProcessSpawnConfig*>(frame.r10);
+        reinterpret_cast<const ProcessSpawnConfig*>(syscall::argument(frame, 3));
     if (config_user == nullptr) {
         return false;
     }
 
     uint64_t cwd_ptr = 0;
-    if (!vm::copy_from_user(parent.cr3,
+    if (!vm::copy_from_user(parent.address_space,
                             &cwd_ptr,
                             reinterpret_cast<uint64_t>(&config_user->cwd_ptr),
                             sizeof(cwd_ptr))) {
@@ -373,7 +376,7 @@ bool prepare_spawn_config(process::Task& parent,
 
     if (has_stdio &&
         (stdio == nullptr ||
-         !vm::copy_from_user(parent.cr3,
+         !vm::copy_from_user(parent.address_space,
                              stdio,
                              reinterpret_cast<uint64_t>(&config_user->stdio),
                              sizeof(*stdio)))) {
@@ -394,7 +397,7 @@ bool prepare_spawn_config(process::Task& parent,
     }
     uint64_t principal_handle = 0;
     if (!vm::copy_from_user(
-            parent.cr3,
+            parent.address_space,
             &principal_handle,
             reinterpret_cast<uint64_t>(&config_user->principal_handle),
             sizeof(principal_handle))) {
@@ -630,20 +633,20 @@ void install_standard_descriptors(process::Task& parent,
 }  // namespace
 
 Result handle_syscall(SyscallFrame& frame) {
-    switch (static_cast<SystemCall>(frame.rax)) {
+    switch (static_cast<SystemCall>(syscall::syscall_number(frame))) {
         case SystemCall::AbiMajor: {
-            frame.rax = kAbiMajor;
+            syscall::result_register(frame) = kAbiMajor;
             return Result::Continue;
         }
         case SystemCall::AbiMinor: {
-            frame.rax = kAbiMinor;
+            syscall::result_register(frame) = kAbiMinor;
             return Result::Continue;
         }
         case SystemCall::SystemInfo: {
             process::Task* proc = process::current();
-            if (proc == nullptr || frame.rdi == 0 ||
-                frame.rsi < sizeof(SystemInfo)) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (proc == nullptr || syscall::argument(frame, 0) == 0 ||
+                syscall::argument(frame, 1) < sizeof(SystemInfo)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -656,12 +659,14 @@ Result handle_syscall(SyscallFrame& frame) {
             string_util::copy(info.version,
                               sizeof(info.version),
                               "Neutrino kernel");
-            string_util::copy(info.machine, sizeof(info.machine), "x86_64");
-            if (!vm::copy_to_user(proc->cr3, frame.rdi, &info, sizeof(info))) {
-                frame.rax = static_cast<uint64_t>(-1);
+            string_util::copy(info.machine,
+                              sizeof(info.machine),
+                              platform::hardware::architecture_name);
+            if (!vm::copy_to_user(proc->address_space, syscall::argument(frame, 0), &info, sizeof(info))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::SettingsGet: {
@@ -670,16 +675,16 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t local_id = 0;
             if (proc == nullptr ||
                 !current_user_settings_identity(*proc, machine_id, local_id)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char key[config::kMaxKeyLength];
-            if (!vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rdi),
+            if (!vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       key,
                                       sizeof(key))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char value[config::kMaxValueLength];
@@ -690,23 +695,23 @@ Result handle_syscall(SyscallFrame& frame) {
                                        value,
                                        sizeof(value),
                                        value_length)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            if (frame.rsi == 0) {
-                if (frame.rdx != 0) {
-                    frame.rax = static_cast<uint64_t>(-1);
+            if (syscall::argument(frame, 1) == 0) {
+                if (syscall::argument(frame, 2) != 0) {
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
-            } else if (frame.rdx < value_length ||
-                       !vm::copy_to_user(proc->cr3,
-                                         frame.rsi,
+            } else if (syscall::argument(frame, 2) < value_length ||
+                       !vm::copy_to_user(proc->address_space,
+                                         syscall::argument(frame, 1),
                                          value,
                                          value_length)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = value_length;
+            syscall::result_register(frame) = value_length;
             return Result::Continue;
         }
         case SystemCall::SettingsSet: {
@@ -715,24 +720,24 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t local_id = 0;
             if (proc == nullptr ||
                 !current_user_settings_identity(*proc, machine_id, local_id)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char key[config::kMaxKeyLength];
             char value[config::kMaxValueLength];
-            if (!vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rdi),
+            if (!vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       key,
                                       sizeof(key)) ||
-                !vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rsi),
+                !vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                                       value,
                                       sizeof(value))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = settings::set_user_string_and_save(machine_id,
+            syscall::result_register(frame) = settings::set_user_string_and_save(machine_id,
                                                             local_id,
                                                             key,
                                                             value)
@@ -743,20 +748,20 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::MachineSettingsGet: {
             process::Task* proc = process::current();
             if (proc == nullptr || !allow_machine_settings_read(*proc)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             char value[config::kMaxValueLength];
             size_t value_length = 0;
-            if (!vm::copy_user_string(proc->cr3, reinterpret_cast<const char*>(frame.rdi), key, sizeof(key)) ||
+            if (!vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 0)), key, sizeof(key)) ||
                 !settings::copy_string(key, value, sizeof(value), value_length) ||
-                (frame.rsi == 0 ? frame.rdx != 0 :
-                 (frame.rdx < value_length || !vm::copy_to_user(proc->cr3, frame.rsi, value, value_length)))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
+                 (syscall::argument(frame, 2) < value_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), value, value_length)))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = value_length;
+            syscall::result_register(frame) = value_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsSet: {
@@ -765,17 +770,17 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::SystemWriteSettings,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             char value[config::kMaxValueLength];
-            if (!vm::copy_user_string(proc->cr3, reinterpret_cast<const char*>(frame.rdi), key, sizeof(key)) ||
-                !vm::copy_user_string(proc->cr3, reinterpret_cast<const char*>(frame.rsi), value, sizeof(value))) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (!vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 0)), key, sizeof(key)) ||
+                !vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 1)), value, sizeof(value))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = settings::set_string_and_save(key, value) ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = settings::set_string_and_save(key, value) ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::SettingsKeyAt: {
@@ -783,58 +788,58 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t machine_id = 0;
             uint64_t local_id = 0;
             if (proc == nullptr || !current_user_settings_identity(*proc, machine_id, local_id)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             size_t key_length = 0;
-            if (!settings::copy_user_key(machine_id, local_id, static_cast<size_t>(frame.rdi),
+            if (!settings::copy_user_key(machine_id, local_id, static_cast<size_t>(syscall::argument(frame, 0)),
                                          key, sizeof(key), key_length) ||
-                (frame.rsi == 0 ? frame.rdx != 0 :
-                 (frame.rdx < key_length || !vm::copy_to_user(proc->cr3, frame.rsi, key, key_length)))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
+                 (syscall::argument(frame, 2) < key_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), key, key_length)))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = key_length;
+            syscall::result_register(frame) = key_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsKeyAt: {
             process::Task* proc = process::current();
             if (proc == nullptr || !allow_machine_settings_read(*proc)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             size_t key_length = 0;
-            if (!settings::copy_key(static_cast<size_t>(frame.rdi), key, sizeof(key), key_length) ||
-                (frame.rsi == 0 ? frame.rdx != 0 :
-                 (frame.rdx < key_length || !vm::copy_to_user(proc->cr3, frame.rsi, key, key_length)))) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (!settings::copy_key(static_cast<size_t>(syscall::argument(frame, 0)), key, sizeof(key), key_length) ||
+                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
+                 (syscall::argument(frame, 2) < key_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), key, key_length)))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = key_length;
+            syscall::result_register(frame) = key_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsAccess: {
             process::Task* proc = process::current();
             if (proc == nullptr || !allow_machine_settings_read(*proc)) {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
                 return Result::Continue;
             }
             sync::LockGuard guard(proc->resources->lock);
-            frame.rax = capabilities::principal_allows(
+            syscall::result_register(frame) = capabilities::principal_allows(
                             *proc->resources->principal,
                             capabilities::CapabilityKind::SystemWriteSettings)
                             ? 2 : 1;
             return Result::Continue;
         }
         case SystemCall::Exit: {
-            frame.rax = frame.rdi & 0xFFFFu;
+            syscall::result_register(frame) = syscall::argument(frame, 0) & 0xFFFFu;
             process::Task* proc = process::current();
             if (proc != nullptr) {
                 process::terminate_group(
                     *proc,
-                    static_cast<uint16_t>(frame.rax));
+                    static_cast<uint16_t>(syscall::result_register(frame)));
             }
             return Result::Reschedule;
         }
@@ -844,14 +849,14 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::Sleep: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            uint64_t duration_ns = frame.rdi;
+            uint64_t duration_ns = syscall::argument(frame, 0);
             uint64_t ticks = timekeeping::ticks_for_duration_ns(duration_ns);
             if (ticks == 0) {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
                 return Result::Continue;
             }
 
@@ -861,20 +866,20 @@ Result handle_syscall(SyscallFrame& frame) {
                                                 : now_ticks + ticks;
             proc->waiting_on = nullptr;
             process::store_state(*proc, process::State::Blocked);
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Reschedule;
         }
         case SystemCall::DescriptorOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t type = static_cast<uint32_t>(frame.rdi & 0xFFFFu);
+            uint32_t type = static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFu);
             capabilities::CapabilityKind required{};
             if (descriptor_type_capability(type, required) &&
                 !require_capability(*proc, required, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -883,10 +888,10 @@ Result handle_syscall(SyscallFrame& frame) {
                 descriptor::open(*proc,
                                  proc->resources->descriptors,
                                  type,
-                                 frame.rsi,
-                                 frame.rdx,
-                                 frame.r10);
-            frame.rax = (handle == descriptor::kInvalidHandle)
+                                 syscall::argument(frame, 1),
+                                 syscall::argument(frame, 2),
+                                 syscall::argument(frame, 3));
+            syscall::result_register(frame) = (handle == descriptor::kInvalidHandle)
                             ? static_cast<uint64_t>(-1)
                             : static_cast<uint64_t>(handle);
             return Result::Continue;
@@ -894,40 +899,40 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DescriptorRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             uint32_t handle =
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu);
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu);
             sync::LockGuard descriptor_guard(
                 proc->resources->descriptor_lock);
             int64_t result = descriptor::read(*proc,
                                               proc->resources->descriptors,
                                               handle,
-                                              frame.rsi,
-                                              frame.rdx,
-                                              frame.r10);
+                                              syscall::argument(frame, 1),
+                                              syscall::argument(frame, 2),
+                                              syscall::argument(frame, 3));
             if (result == descriptor::kWouldBlock) {
-                frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+                syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
                 return Result::Reschedule;
             }
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::DescriptorWrite: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             uint32_t handle =
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu);
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu);
             if (descriptor_handle_is_storage(*proc, handle) &&
                  !require_capability(
                      *proc,
                      capabilities::CapabilityKind::StorageRawWrite,
                      frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -935,35 +940,35 @@ Result handle_syscall(SyscallFrame& frame) {
             int64_t result = descriptor::write(*proc,
                                                proc->resources->descriptors,
                                                handle,
-                                               frame.rsi,
-                                               frame.rdx,
-                                               frame.r10);
+                                               syscall::argument(frame, 1),
+                                               syscall::argument(frame, 2),
+                                               syscall::argument(frame, 3));
             if (result == descriptor::kWouldBlock) {
-                frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+                syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
                 return Result::Reschedule;
             }
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::DescriptorClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
                 proc->resources->descriptor_lock);
             bool ok = descriptor::close(*proc,
                                         proc->resources->descriptors,
-                                        static_cast<uint32_t>(frame.rdi &
+                                        static_cast<uint32_t>(syscall::argument(frame, 0) &
                                                                0xFFFFFFFFu));
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DescriptorGetType: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -971,16 +976,16 @@ Result handle_syscall(SyscallFrame& frame) {
             uint16_t type = 0;
             bool ok = descriptor::get_type(
                 proc->resources->descriptors,
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu),
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
                 type);
-            frame.rax =
+            syscall::result_register(frame) =
                 ok ? static_cast<uint64_t>(type) : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DescriptorTestFlag: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -988,20 +993,20 @@ Result handle_syscall(SyscallFrame& frame) {
             bool value = false;
             bool ok = descriptor::test_flag(
                 proc->resources->descriptors,
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu),
-                static_cast<uint64_t>(frame.rsi),
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
+                static_cast<uint64_t>(syscall::argument(frame, 1)),
                 value);
             if (!ok) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
             } else {
-                frame.rax = value ? 1 : 0;
+                syscall::result_register(frame) = value ? 1 : 0;
             }
             return Result::Continue;
         }
         case SystemCall::DescriptorGetFlags: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -1009,43 +1014,43 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t flags = 0;
             bool ok = descriptor::get_flags(
                 proc->resources->descriptors,
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu),
-                frame.rsi != 0,
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
+                syscall::argument(frame, 1) != 0,
                 flags);
-            frame.rax =
+            syscall::result_register(frame) =
                 ok ? flags : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DescriptorGetProperty: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             uint32_t handle =
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu);
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu);
             sync::LockGuard descriptor_guard(
                 proc->resources->descriptor_lock);
             int result = descriptor::get_property(
                 *proc,
                 proc->resources->descriptors,
                 handle,
-                static_cast<uint32_t>(frame.rsi & 0xFFFFFFFFu),
-                frame.rdx,
-                frame.r10);
-            frame.rax = (result == 0) ? 0 : static_cast<uint64_t>(-1);
+                static_cast<uint32_t>(syscall::argument(frame, 1) & 0xFFFFFFFFu),
+                syscall::argument(frame, 2),
+                syscall::argument(frame, 3));
+            syscall::result_register(frame) = (result == 0) ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DescriptorSetProperty: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             uint32_t handle =
-                static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu);
+                static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu);
             uint32_t property =
-                static_cast<uint32_t>(frame.rsi & 0xFFFFFFFFu);
+                static_cast<uint32_t>(syscall::argument(frame, 1) & 0xFFFFFFFFu);
             uint16_t type = 0;
             {
                 sync::LockGuard descriptor_guard(
@@ -1060,7 +1065,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::SystemWriteSettings,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -1070,35 +1075,35 @@ Result handle_syscall(SyscallFrame& frame) {
                 proc->resources->descriptors,
                 handle,
                 property,
-                frame.rdx,
-                frame.r10);
-            frame.rax = (result == 0) ? 0 : static_cast<uint64_t>(-1);
+                syscall::argument(frame, 2),
+                syscall::argument(frame, 3));
+            syscall::result_register(frame) = (result == 0) ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DescriptorWait: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
                 proc->resources->descriptor_lock);
             int result = descriptor::wait(*proc,
                                           proc->resources->descriptors,
-                                          frame.rdi,
-                                          static_cast<size_t>(frame.rsi));
+                                          syscall::argument(frame, 0),
+                                          static_cast<size_t>(syscall::argument(frame, 1)));
             if (result == descriptor::kWouldBlock) {
-                frame.rax = static_cast<uint64_t>(
+                syscall::result_register(frame) = static_cast<uint64_t>(
                     static_cast<int64_t>(result));
                 return Result::Reschedule;
             }
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::Mount: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (!require_capability(
@@ -1109,28 +1114,28 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::StorageRawRead,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             fs::BlockDevice device{};
             if (!descriptor::block_device_from_descriptor(
                     *proc,
-                    static_cast<uint32_t>(frame.rdi & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
                     device)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char mount_name[64]{};
             const char* mount_name_ptr = nullptr;
-            if (frame.rsi != 0) {
+            if (syscall::argument(frame, 1) != 0) {
                 if (!vm::copy_user_string(
-                        proc->cr3,
-                        reinterpret_cast<const char*>(frame.rsi),
+                        proc->address_space,
+                        reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                         mount_name,
                         sizeof(mount_name))) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
                 if (mount_name[0] != '\0') {
@@ -1139,13 +1144,13 @@ Result handle_syscall(SyscallFrame& frame) {
             }
 
             bool ok = fs::mount_block_device(device, mount_name_ptr);
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::RescanBlockDevices: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (!require_capability(
@@ -1160,105 +1165,105 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::StorageRawRead,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             size_t mounted = 0;
             bool ok = fs::mount_requested_filesystems(nullptr, nullptr, 0, mounted);
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::FileOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             int32_t handle = file_io::open_file(*proc, path);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::FileOpenFlags: {
             process::Task* proc = process::current();
-            uint32_t flags = static_cast<uint32_t>(frame.rsi);
+            uint32_t flags = static_cast<uint32_t>(syscall::argument(frame, 1));
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int32_t handle = file_io::open_file(
                 *proc,
-                reinterpret_cast<const char*>(frame.rdi),
+                reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                 flags);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::FileSeek: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = file_io::seek_file(
                 *proc,
-                static_cast<uint32_t>(frame.rdi),
-                static_cast<int64_t>(frame.rsi),
-                static_cast<uint32_t>(frame.rdx));
-            frame.rax = static_cast<uint64_t>(result);
+                static_cast<uint32_t>(syscall::argument(frame, 0)),
+                static_cast<int64_t>(syscall::argument(frame, 1)),
+                static_cast<uint32_t>(syscall::argument(frame, 2)));
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return Result::Continue;
         }
         case SystemCall::FileStat: {
             process::Task* proc = process::current();
             file_io::Metadata metadata{};
-            if (proc == nullptr || frame.rsi == 0 ||
+            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
                 !file_io::stat_file(
-                    *proc, static_cast<uint32_t>(frame.rdi), metadata) ||
-                !vm::copy_to_user(proc->cr3,
-                                  frame.rsi,
+                    *proc, static_cast<uint32_t>(syscall::argument(frame, 0)), metadata) ||
+                !vm::copy_to_user(proc->address_space,
+                                  syscall::argument(frame, 1),
                                   &metadata,
                                   sizeof(metadata))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::PathStat: {
             process::Task* proc = process::current();
             file_io::Metadata metadata{};
-            if (proc == nullptr || frame.rsi == 0 ||
+            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
                 !file_io::stat_path(
-                    *proc, reinterpret_cast<const char*>(frame.rdi), metadata) ||
-                !vm::copy_to_user(proc->cr3,
-                                  frame.rsi,
+                    *proc, reinterpret_cast<const char*>(syscall::argument(frame, 0)), metadata) ||
+                !vm::copy_to_user(proc->address_space,
+                                  syscall::argument(frame, 1),
                                   &metadata,
                                   sizeof(metadata))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::FileClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool ok =
-                file_io::close_file(*proc, static_cast<uint32_t>(frame.rdi));
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+                file_io::close_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)));
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::FileSync: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool ok =
-                file_io::sync_file(*proc, static_cast<uint32_t>(frame.rdi));
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+                file_io::sync_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)));
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::Sync: {
@@ -1267,11 +1272,11 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::StorageManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool ok = fs::block_cache::flush_all();
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::Shutdown: {
@@ -1280,7 +1285,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::SystemPower,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool ok = fs::block_cache::flush_all();
@@ -1296,43 +1301,43 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ModuleLoad: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (!require_capability(*proc,
                                     capabilities::CapabilityKind::ModuleLoad,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            const char* path_user = reinterpret_cast<const char*>(frame.rdi);
+            const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             if (path_user == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char path_input[path_util::kMaxPathLength];
-            if (!vm::copy_user_string(proc->cr3,
+            if (!vm::copy_user_string(proc->address_space,
                                       path_user,
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char resolved[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             if (!kernel_module::load_from_file(resolved)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             driver_registry::probe_pci_drivers();
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::ModuleCount: {
@@ -1342,106 +1347,106 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::SystemMonitor,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = static_cast<uint64_t>(kernel_module::loaded_count());
+            syscall::result_register(frame) = static_cast<uint64_t>(kernel_module::loaded_count());
             return Result::Continue;
         }
         case SystemCall::ModuleInfo: {
             process::Task* proc = process::current();
-            if (proc == nullptr || frame.rsi == 0 ||
+            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
                 !require_capability(
                     *proc,
                     capabilities::CapabilityKind::SystemMonitor,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             kernel_module::ModuleInfo info{};
-            if (!kernel_module::info_at(static_cast<size_t>(frame.rdi), info)) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (!kernel_module::info_at(static_cast<size_t>(syscall::argument(frame, 0)), info)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            if (!vm::copy_to_user(proc->cr3,
-                                  frame.rsi,
+            if (!vm::copy_to_user(proc->address_space,
+                                  syscall::argument(frame, 1),
                                   &info,
                                   sizeof(info))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::FileRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result =
                 file_io::read_file(*proc,
-                                   static_cast<uint32_t>(frame.rdi),
-                                   frame.rsi,
-                                   frame.rdx);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+                                   static_cast<uint32_t>(syscall::argument(frame, 0)),
+                                   syscall::argument(frame, 1),
+                                   syscall::argument(frame, 2));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::FileReadAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = file_io::read_file_at(
                 *proc,
-                static_cast<uint32_t>(frame.rdi),
-                frame.rsi,
-                frame.rdx,
-                frame.r10);
-            frame.rax = static_cast<uint64_t>(result);
+                static_cast<uint32_t>(syscall::argument(frame, 0)),
+                syscall::argument(frame, 1),
+                syscall::argument(frame, 2),
+                syscall::argument(frame, 3));
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return Result::Continue;
         }
         case SystemCall::FileWrite: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result =
                 file_io::write_file(*proc,
-                                    static_cast<uint32_t>(frame.rdi),
-                                    frame.rsi,
-                                    frame.rdx);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+                                    static_cast<uint32_t>(syscall::argument(frame, 0)),
+                                    syscall::argument(frame, 1),
+                                    syscall::argument(frame, 2));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::FileCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             int32_t handle = file_io::create_file(*proc, path);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::ProcessExec: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (!require_capability(*proc, capabilities::CapabilityKind::ProcessSpawn, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path_user = reinterpret_cast<const char*>(frame.rdi);
-            const char* args = reinterpret_cast<const char*>(frame.rsi);
-            uint64_t flags = frame.rdx;
-            const char* cwd_user = reinterpret_cast<const char*>(frame.r10);
+            const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
+            const char* args = reinterpret_cast<const char*>(syscall::argument(frame, 1));
+            uint64_t flags = syscall::argument(frame, 2);
+            const char* cwd_user = reinterpret_cast<const char*>(syscall::argument(frame, 3));
             capabilities::Principal* child_principal = nullptr;
             if (!prepare_spawn_config(*proc,
                                       frame,
@@ -1450,35 +1455,35 @@ Result handle_syscall(SyscallFrame& frame) {
                                       cwd_user,
                                       nullptr,
                                       child_principal)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             PrincipalRefGuard child_principal_ref(child_principal);
 
             if (path_user == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char path_input[path_util::kMaxPathLength];
-            if (!vm::copy_user_string(proc->cr3,
+            if (!vm::copy_user_string(proc->address_space,
                                       path_user,
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char resolved_exec[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved_exec)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             process::Task* child = process::allocate();
             if (child == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -1496,7 +1501,7 @@ Result handle_syscall(SyscallFrame& frame) {
             bool child_cwd_valid = false;
             if (cwd_user != nullptr) {
                 char cwd_input[path_util::kMaxPathLength];
-                if (vm::copy_user_string(proc->cr3,
+                if (vm::copy_user_string(proc->address_space,
                                          cwd_user,
                                          cwd_input,
                                          sizeof(cwd_input)) &&
@@ -1514,22 +1519,21 @@ Result handle_syscall(SyscallFrame& frame) {
 
             if (!loader::load_file_into_process(resolved_exec, *child)) {
                 process::reclaim(*child);
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             inherit_standard_descriptors(*proc, *child);
 
             uint64_t arg_ptr = place_args_on_stack(*child, args);
 
-            memset(&child->context, 0, sizeof(child->context));
-            child->context.user_rip = child->user_ip;
-            child->context.user_rsp = child->user_sp;
-            child->context.user_rflags = 0x202;
-            child->context.r11 = 0x202;
-            child->context.rdi = arg_ptr;
-            child->context.rsi =
-                flags & ~kProcessSpawnFlagPrincipalConfig;
-            child->context.rax = 0;
+            syscall::initialize_user_frame(child->context,
+                                           child->user_ip,
+                                           child->user_sp,
+                                           arg_ptr);
+            syscall::set_argument(
+                child->context,
+                1,
+                flags & ~kProcessSpawnFlagPrincipalConfig);
             child->has_context = true;
 
             // A child is an independent scheduling entity.  Leave it
@@ -1542,24 +1546,24 @@ Result handle_syscall(SyscallFrame& frame) {
             proc->console_transferred = transferred;
             process::store_state(*child, process::State::Ready);
             scheduler::enqueue(child);
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Reschedule;
         }
         case SystemCall::Child: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (!require_capability(*proc, capabilities::CapabilityKind::ProcessSpawn, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            const char* path_user = reinterpret_cast<const char*>(frame.rdi);
-            const char* args = reinterpret_cast<const char*>(frame.rsi);
-            uint64_t flags = frame.rdx;
-            const char* cwd_user = reinterpret_cast<const char*>(frame.r10);
+            const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
+            const char* args = reinterpret_cast<const char*>(syscall::argument(frame, 1));
+            uint64_t flags = syscall::argument(frame, 2);
+            const char* cwd_user = reinterpret_cast<const char*>(syscall::argument(frame, 3));
             bool has_stdio_config =
                 (flags & kProcessChildFlagStdioConfig) != 0;
             ProcessStdioConfig stdio{};
@@ -1571,35 +1575,35 @@ Result handle_syscall(SyscallFrame& frame) {
                                       cwd_user,
                                       &stdio,
                                       child_principal)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             PrincipalRefGuard child_principal_ref(child_principal);
 
             if (path_user == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char path_input[path_util::kMaxPathLength];
-            if (!vm::copy_user_string(proc->cr3,
+            if (!vm::copy_user_string(proc->address_space,
                                       path_user,
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char resolved_exec[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved_exec)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             process::Task* child = process::allocate();
             if (child == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -1617,7 +1621,7 @@ Result handle_syscall(SyscallFrame& frame) {
             bool child_cwd_valid = false;
             if (cwd_user != nullptr) {
                 char cwd_input[path_util::kMaxPathLength];
-                if (vm::copy_user_string(proc->cr3,
+                if (vm::copy_user_string(proc->address_space,
                                          cwd_user,
                                          cwd_input,
                                          sizeof(cwd_input)) &&
@@ -1635,7 +1639,7 @@ Result handle_syscall(SyscallFrame& frame) {
 
             if (!loader::load_file_into_process(resolved_exec, *child)) {
                 process::reclaim(*child);
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             inherit_standard_descriptors(*proc, *child);
@@ -1645,16 +1649,15 @@ Result handle_syscall(SyscallFrame& frame) {
 
             uint64_t arg_ptr = place_args_on_stack(*child, args);
 
-            memset(&child->context, 0, sizeof(child->context));
-            child->context.user_rip = child->user_ip;
-            child->context.user_rsp = child->user_sp;
-            child->context.user_rflags = 0x202;
-            child->context.r11 = 0x202;
-            child->context.rdi = arg_ptr;
-            child->context.rsi =
+            syscall::initialize_user_frame(child->context,
+                                           child->user_ip,
+                                           child->user_sp,
+                                           arg_ptr);
+            syscall::set_argument(
+                child->context,
+                1,
                 flags & ~(kProcessChildFlagStdioConfig |
-                          kProcessSpawnFlagPrincipalConfig);
-            child->context.rax = 0;
+                          kProcessSpawnFlagPrincipalConfig));
             child->has_context = true;
 
             // Asynchronous children need independent CPU placement too;
@@ -1664,35 +1667,35 @@ Result handle_syscall(SyscallFrame& frame) {
             process::store_state(*child, process::State::Ready);
             scheduler::enqueue(child);
 
-            frame.rax = static_cast<uint64_t>(child->tid);
+            syscall::result_register(frame) = static_cast<uint64_t>(child->tid);
             return Result::Continue;
         }
         case SystemCall::ProcessSetCwd: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            const char* path_user = reinterpret_cast<const char*>(frame.rdi);
+            const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             if (path_user == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char path_input[path_util::kMaxPathLength];
-            if (!vm::copy_user_string(proc->cr3,
+            if (!vm::copy_user_string(proc->address_space,
                                       path_user,
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             char resolved[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -1702,20 +1705,20 @@ Result handle_syscall(SyscallFrame& frame) {
                                   sizeof(proc->resources->cwd),
                                   resolved);
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::ProcessGetCwd: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            char* buffer = reinterpret_cast<char*>(frame.rdi);
-            uint64_t buffer_size = frame.rsi;
+            char* buffer = reinterpret_cast<char*>(syscall::argument(frame, 0));
+            uint64_t buffer_size = syscall::argument(frame, 1);
             if (buffer == nullptr || buffer_size == 0) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -1723,125 +1726,125 @@ Result handle_syscall(SyscallFrame& frame) {
             snapshot_cwd(*proc, cwd);
             char user_cwd[path_util::kMaxPathLength];
             if (!path_util::build_user_path(cwd, user_cwd)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             size_t cwd_len = string_util::length(user_cwd);
             if (cwd_len + 1 > buffer_size) {
                 if (buffer_size == 0) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
                 cwd_len = static_cast<size_t>(buffer_size - 1);
             }
 
-            if (!vm::copy_to_user(proc->cr3,
+            if (!vm::copy_to_user(proc->address_space,
                                   reinterpret_cast<uint64_t>(buffer),
                                   user_cwd,
                                   cwd_len)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             const char terminator = '\0';
-            if (!vm::copy_to_user(proc->cr3,
+            if (!vm::copy_to_user(proc->address_space,
                                   reinterpret_cast<uint64_t>(buffer) + cwd_len,
                                   &terminator,
                                   sizeof(terminator))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = static_cast<uint64_t>(cwd_len);
+            syscall::result_register(frame) = static_cast<uint64_t>(cwd_len);
             return Result::Continue;
         }
         case SystemCall::DirectoryOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             int32_t handle = file_io::open_directory(*proc, path);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::DirectoryRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result =
                 file_io::read_directory(*proc,
-                                        static_cast<uint32_t>(frame.rdi),
-                                        frame.rsi);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(result));
+                                        static_cast<uint32_t>(syscall::argument(frame, 0)),
+                                        syscall::argument(frame, 1));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::DirectoryClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool ok = file_io::close_directory(*proc,
-                                               static_cast<uint32_t>(frame.rdi));
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+                                               static_cast<uint32_t>(syscall::argument(frame, 0)));
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::DirectoryOpenRoot: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int32_t handle = file_io::open_directory_root(*proc);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::DirectoryOpenAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t parent = static_cast<uint32_t>(frame.rdi);
-            const char* name = reinterpret_cast<const char*>(frame.rsi);
+            uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
+            const char* name = reinterpret_cast<const char*>(syscall::argument(frame, 1));
             int32_t handle = file_io::open_directory_at(*proc, parent, name);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::FileOpenAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t parent = static_cast<uint32_t>(frame.rdi);
-            const char* name = reinterpret_cast<const char*>(frame.rsi);
+            uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
+            const char* name = reinterpret_cast<const char*>(syscall::argument(frame, 1));
             int32_t handle = file_io::open_file_at(*proc, parent, name);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::FileCreateAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t parent = static_cast<uint32_t>(frame.rdi);
-            const char* name = reinterpret_cast<const char*>(frame.rsi);
+            uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
+            const char* name = reinterpret_cast<const char*>(syscall::argument(frame, 1));
             int32_t handle = file_io::create_file_at(*proc, parent, name);
-            frame.rax = static_cast<uint64_t>(static_cast<int64_t>(handle));
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(handle));
             return Result::Continue;
         }
         case SystemCall::DirectoryCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
-            frame.rax = file_io::create_directory(*proc, path)
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
+            syscall::result_register(frame) = file_io::create_directory(*proc, path)
                             ? 0
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
@@ -1849,11 +1852,11 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileRemove: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
-            frame.rax = static_cast<uint64_t>(
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
+            syscall::result_register(frame) = static_cast<uint64_t>(
                 static_cast<int64_t>(file_io::remove_file_with_error(
                     *proc, path)));
             return Result::Continue;
@@ -1861,27 +1864,27 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileGetAcl: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = static_cast<uint64_t>(file_io::get_acl(
+            syscall::result_register(frame) = static_cast<uint64_t>(file_io::get_acl(
                 *proc,
-                reinterpret_cast<const char*>(frame.rdi),
-                frame.rsi,
-                frame.rdx));
+                reinterpret_cast<const char*>(syscall::argument(frame, 0)),
+                syscall::argument(frame, 1),
+                syscall::argument(frame, 2)));
             return Result::Continue;
         }
         case SystemCall::FileSetAcl: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = file_io::set_acl(
+            syscall::result_register(frame) = file_io::set_acl(
                             *proc,
-                            reinterpret_cast<const char*>(frame.rdi),
-                            frame.rsi,
-                            frame.rdx)
+                            reinterpret_cast<const char*>(syscall::argument(frame, 0)),
+                            syscall::argument(frame, 1),
+                            syscall::argument(frame, 2))
                             ? 0
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
@@ -1889,11 +1892,11 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryRemove: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            const char* path = reinterpret_cast<const char*>(frame.rdi);
-            frame.rax = static_cast<uint64_t>(
+            const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
+            syscall::result_register(frame) = static_cast<uint64_t>(
                 static_cast<int64_t>(file_io::remove_directory_with_error(
                     *proc, path)));
             return Result::Continue;
@@ -1903,83 +1906,81 @@ Result handle_syscall(SyscallFrame& frame) {
             if (proc == nullptr) {
                 log_message(LogLevel::Warn,
                             "TimeGet: no current process");
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             auto* out_time =
-                reinterpret_cast<NeutrinoWallTime*>(frame.rdi);
-            uint64_t out_size = frame.rsi;
+                reinterpret_cast<NeutrinoWallTime*>(syscall::argument(frame, 0));
+            uint64_t out_size = syscall::argument(frame, 1);
             if (out_time == nullptr || out_size < sizeof(NeutrinoWallTime)) {
                 log_message(LogLevel::Warn,
                             "TimeGet: invalid output ptr=%llx size=%llu expected=%zu",
-                            static_cast<unsigned long long>(frame.rdi),
+                            static_cast<unsigned long long>(syscall::argument(frame, 0)),
                             static_cast<unsigned long long>(out_size),
                             sizeof(NeutrinoWallTime));
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
             NeutrinoWallTime snapshot{};
             if (!timekeeping::snapshot(snapshot)) {
-                log_message(LogLevel::Warn,
-                            "TimeGet: wall clock snapshot unavailable");
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            if (!vm::copy_to_user(proc->cr3,
+            if (!vm::copy_to_user(proc->address_space,
                                   reinterpret_cast<uint64_t>(out_time),
                                   &snapshot,
                                   sizeof(snapshot))) {
                 log_message(LogLevel::Warn,
-                            "TimeGet: copy_to_user failed pid=%u cr3=%llx ptr=%llx size=%zu",
+                            "TimeGet: copy_to_user failed pid=%u address_space=%llx ptr=%llx size=%zu",
                             static_cast<unsigned>(proc->tid),
-                            static_cast<unsigned long long>(proc->cr3),
-                            static_cast<unsigned long long>(frame.rdi),
+                            static_cast<unsigned long long>(proc->address_space),
+                            static_cast<unsigned long long>(syscall::argument(frame, 0)),
                             sizeof(snapshot));
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::ClockGet: {
-            if (frame.rdi == 0) {
-                frame.rax = timekeeping::nanoseconds_since_boot();
+            if (syscall::argument(frame, 0) == 0) {
+                syscall::result_register(frame) = timekeeping::nanoseconds_since_boot();
                 return Result::Continue;
             }
-            if (frame.rdi == 1) {
+            if (syscall::argument(frame, 0) == 1) {
                 NeutrinoWallTime snapshot{};
                 if (!timekeeping::snapshot(snapshot) ||
                     snapshot.unix_seconds >
                         (UINT64_MAX - snapshot.nanoseconds) / 1000000000ull) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
-                frame.rax = snapshot.unix_seconds * 1000000000ull +
+                syscall::result_register(frame) = snapshot.unix_seconds * 1000000000ull +
                             snapshot.nanoseconds;
                 return Result::Continue;
             }
-            frame.rax = static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::RandomGet: {
             process::Task* proc = process::current();
-            uint64_t user_address = frame.rdi;
-            size_t length = static_cast<size_t>(frame.rsi);
+            uint64_t user_address = syscall::argument(frame, 0);
+            size_t length = static_cast<size_t>(syscall::argument(frame, 1));
             constexpr size_t kMaxRandomRequest = 1024 * 1024;
             if (proc == nullptr || length > kMaxRandomRequest ||
                 (length != 0 && user_address == 0)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (length != 0 &&
-                !vm::validate_user_buffer(proc->cr3,
+                !vm::validate_user_buffer(proc->address_space,
                                           user_address,
                                           length,
                                           true)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
 
@@ -1991,32 +1992,32 @@ Result handle_syscall(SyscallFrame& frame) {
                     chunk = sizeof(buffer);
                 }
                 if (!kernel_random::secure_fill(buffer, chunk) ||
-                    !vm::copy_to_user(proc->cr3,
+                    !vm::copy_to_user(proc->address_space,
                                       user_address + offset,
                                       buffer,
                                       chunk)) {
                     memset(buffer, 0, sizeof(buffer));
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
                 offset += chunk;
             }
             memset(buffer, 0, sizeof(buffer));
-            frame.rax = length;
+            syscall::result_register(frame) = length;
             return Result::Continue;
         }
         case SystemCall::MapAnonymous: {
             process::Task* proc = process::current();
-            uint64_t flags = frame.rsi;
+            uint64_t flags = syscall::argument(frame, 1);
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            size_t length = static_cast<size_t>(frame.rdi);
+            size_t length = static_cast<size_t>(syscall::argument(frame, 0));
             uint64_t addr =
                 mapping_within_limit(*proc, length)
-                    ? vm::map_anonymous(proc->cr3, length, flags)
+                    ? vm::map_anonymous(proc->address_space, length, flags)
                     : 0;
             if ((flags & (vm::kMapWrite | vm::kMapExecute)) ==
                 (vm::kMapWrite | vm::kMapExecute)) {
@@ -2026,93 +2027,93 @@ Result handle_syscall(SyscallFrame& frame) {
                             length,
                             static_cast<unsigned long long>(addr));
             }
-            frame.rax = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
+            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
             return Result::Continue;
         }
         case SystemCall::DynamicLoad: {
             process::Task* proc = process::current();
             char path[path_util::kMaxPathLength];
-            if (proc == nullptr || frame.rdi == 0 ||
-                !vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rdi),
+            if (proc == nullptr || syscall::argument(frame, 0) == 0 ||
+                !vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       path,
                                       sizeof(path))) {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
                 return Result::Continue;
             }
-            frame.rax = loader::dynamic_load(*proc, path);
+            syscall::result_register(frame) = loader::dynamic_load(*proc, path);
             return Result::Continue;
         }
         case SystemCall::DynamicSymbol: {
             process::Task* proc = process::current();
             char symbol[256];
-            if (proc == nullptr || frame.rsi == 0 ||
-                !vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rsi),
+            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
+                !vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                                       symbol,
                                       sizeof(symbol))) {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
                 return Result::Continue;
             }
-            frame.rax = loader::dynamic_symbol(*proc, frame.rdi, symbol);
+            syscall::result_register(frame) = loader::dynamic_symbol(*proc, syscall::argument(frame, 0), symbol);
             return Result::Continue;
         }
         case SystemCall::DynamicClose: {
             process::Task* proc = process::current();
-            frame.rax = proc != nullptr && loader::dynamic_close(*proc, frame.rdi)
+            syscall::result_register(frame) = proc != nullptr && loader::dynamic_close(*proc, syscall::argument(frame, 0))
                             ? 0
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::MapAt: {
             process::Task* proc = process::current();
-            uint64_t flags = frame.rdx;
+            uint64_t flags = syscall::argument(frame, 2);
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            size_t length = static_cast<size_t>(frame.rsi);
+            size_t length = static_cast<size_t>(syscall::argument(frame, 1));
             uint64_t addr =
                 mapping_within_limit(*proc, length)
                     ? vm::map_at(
-                          proc->cr3, frame.rdi, length, flags)
+                          proc->address_space, syscall::argument(frame, 0), length, flags)
                     : 0;
-            frame.rax = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
+            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
             return Result::Continue;
         }
         case SystemCall::Unmap: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            bool ok = vm::unmap_region(proc->cr3,
-                                       frame.rdi,
-                                       static_cast<size_t>(frame.rsi));
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            bool ok = vm::unmap_region(proc->address_space,
+                                       syscall::argument(frame, 0),
+                                       static_cast<size_t>(syscall::argument(frame, 1)));
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ProtectMemory: {
             process::Task* proc = process::current();
-            uint64_t flags = frame.rdx;
-            if (proc == nullptr || frame.rsi == 0 ||
+            uint64_t flags = syscall::argument(frame, 2);
+            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
                 !mapping_flags_allowed(*proc, flags, frame) ||
                 !vm::set_user_region_writable(
-                    proc->cr3, frame.rdi, frame.rsi,
+                    proc->address_space, syscall::argument(frame, 0), syscall::argument(frame, 1),
                     (flags & vm::kMapWrite) != 0) ||
                 !vm::set_user_region_executable(
-                    proc->cr3, frame.rdi, frame.rsi,
+                    proc->address_space, syscall::argument(frame, 0), syscall::argument(frame, 1),
                     (flags & vm::kMapExecute) != 0)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 if (proc != nullptr &&
                     (flags & (vm::kMapWrite | vm::kMapExecute)) ==
                         (vm::kMapWrite | vm::kMapExecute)) {
                     log_message(LogLevel::Error,
                                 "W+X: pid=%u protect addr=%llx len=%llu failed",
                                 proc->pid,
-                                static_cast<unsigned long long>(frame.rdi),
-                                static_cast<unsigned long long>(frame.rsi));
+                                static_cast<unsigned long long>(syscall::argument(frame, 0)),
+                                static_cast<unsigned long long>(syscall::argument(frame, 1)));
                 }
                 return Result::Continue;
             }
@@ -2121,31 +2122,31 @@ Result handle_syscall(SyscallFrame& frame) {
                 log_message(LogLevel::Debug,
                             "W+X: pid=%u protect addr=%llx len=%llu succeeded",
                             proc->pid,
-                            static_cast<unsigned long long>(frame.rdi),
-                            static_cast<unsigned long long>(frame.rsi));
+                            static_cast<unsigned long long>(syscall::argument(frame, 0)),
+                            static_cast<unsigned long long>(syscall::argument(frame, 1)));
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::MapFilePrivate: {
             process::Task* proc = process::current();
-            uint64_t flags = frame.r10;
+            uint64_t flags = syscall::argument(frame, 3);
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            size_t length = static_cast<size_t>(frame.rdx);
+            size_t length = static_cast<size_t>(syscall::argument(frame, 2));
             uint64_t addr =
                 mapping_within_limit(*proc, length)
                     ? file_io::map_file_private(
                           *proc,
-                          static_cast<uint32_t>(frame.rdi),
-                          frame.rsi,
+                          static_cast<uint32_t>(syscall::argument(frame, 0)),
+                          syscall::argument(frame, 1),
                           length,
                           flags)
                     : 0;
-            frame.rax = addr == 0 ? static_cast<uint64_t>(-1) : addr;
+            syscall::result_register(frame) = addr == 0 ? static_cast<uint64_t>(-1) : addr;
             return Result::Continue;
         }
         case SystemCall::MemoryWriteExecuteEnable: {
@@ -2155,63 +2156,63 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::MemoryWriteExecute,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             {
                 sync::LockGuard guard(proc->resources->lock);
                 proc->resources->write_execute_enabled = true;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::ThreadCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             process::Task* thread = process::create_user_thread(
                 *proc,
-                frame.rdi,
-                frame.rsi,
-                static_cast<size_t>(frame.rdx),
-                frame.r10);
-            frame.rax = thread != nullptr
+                syscall::argument(frame, 0),
+                syscall::argument(frame, 1),
+                static_cast<size_t>(syscall::argument(frame, 2)),
+                syscall::argument(frame, 3));
+            syscall::result_register(frame) = thread != nullptr
                             ? static_cast<uint64_t>(thread->tid)
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ThreadExit: {
-            frame.rax = frame.rdi & 0xFFFFu;
+            syscall::result_register(frame) = syscall::argument(frame, 0) & 0xFFFFu;
             return Result::Unschedule;
         }
         case SystemCall::ThreadJoin: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = -1;
             bool blocked = false;
             if (!process::join_thread(*proc,
-                                      static_cast<uint32_t>(frame.rdi),
+                                      static_cast<uint32_t>(syscall::argument(frame, 0)),
                                       result,
                                       blocked)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (blocked) {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
                 return Result::Reschedule;
             }
-            frame.rax = static_cast<uint64_t>(result);
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return Result::Continue;
         }
         case SystemCall::ThreadDetach: {
             process::Task* proc = process::current();
-            frame.rax = proc != nullptr && process::detach_thread(
-                            *proc, static_cast<uint32_t>(frame.rdi))
+            syscall::result_register(frame) = proc != nullptr && process::detach_thread(
+                            *proc, static_cast<uint32_t>(syscall::argument(frame, 0)))
                             ? 0
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
@@ -2219,84 +2220,84 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FutexWait: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = process::futex_wait(
                 *proc,
-                frame.rdi,
-                static_cast<uint32_t>(frame.rsi));
-            frame.rax = static_cast<uint64_t>(result);
+                syscall::argument(frame, 0),
+                static_cast<uint32_t>(syscall::argument(frame, 1)));
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return result == 0 ? Result::Reschedule : Result::Continue;
         }
         case SystemCall::FutexWake: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = process::futex_wake(
+            syscall::result_register(frame) = process::futex_wake(
                 *proc,
-                frame.rdi,
-                static_cast<size_t>(frame.rsi));
+                syscall::argument(frame, 0),
+                static_cast<size_t>(syscall::argument(frame, 1)));
             return Result::Continue;
         }
         case SystemCall::FutexWaitTimed: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = process::futex_wait_timed(
                 *proc,
-                frame.rdi,
-                static_cast<uint32_t>(frame.rsi),
-                frame.rdx);
-            frame.rax = static_cast<uint64_t>(result);
+                syscall::argument(frame, 0),
+                static_cast<uint32_t>(syscall::argument(frame, 1)),
+                syscall::argument(frame, 2));
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return result == 0 ? Result::Reschedule : Result::Continue;
         }
         case SystemCall::ThreadId: {
             process::Task* proc = process::current();
-            frame.rax = proc != nullptr ? proc->tid : 0;
+            syscall::result_register(frame) = proc != nullptr ? proc->tid : 0;
             return Result::Continue;
         }
         case SystemCall::ProcessId: {
             process::Task* proc = process::current();
-            frame.rax = proc != nullptr ? proc->pid : 0;
+            syscall::result_register(frame) = proc != nullptr ? proc->pid : 0;
             return Result::Continue;
         }
         case SystemCall::ThreadSetTls: {
             process::Task* proc = process::current();
-            frame.rax =
-                proc != nullptr && process::set_thread_tls(*proc, frame.rdi)
+            syscall::result_register(frame) =
+                proc != nullptr && process::set_thread_tls(*proc, syscall::argument(frame, 0))
                     ? 0
                     : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ThreadGetTls: {
             process::Task* proc = process::current();
-            frame.rax = proc != nullptr ? proc->fs_base : 0;
+            syscall::result_register(frame) = proc != nullptr ? proc->fs_base : 0;
             return Result::Continue;
         }
         case SystemCall::ProcessEventSend: {
             process::Task* proc = process::current();
             process::Task* target =
-                process::find_by_tid(static_cast<uint32_t>(frame.rdi));
+                process::find_by_tid(static_cast<uint32_t>(syscall::argument(frame, 0)));
             if (proc == nullptr || target == nullptr ||
                 (target->pid != proc->pid &&
                  !require_capability(
                      *proc,
                      capabilities::CapabilityKind::ProcessControl,
                      frame))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             process::ProcessEvent event{
-                .type = static_cast<uint32_t>(frame.rsi),
+                .type = static_cast<uint32_t>(syscall::argument(frame, 1)),
                 .sender_process_id = proc->pid,
-                .value = frame.rdx,
+                .value = syscall::argument(frame, 2),
             };
-            frame.rax =
+            syscall::result_register(frame) =
                 process::send_event(*proc, target->tid, event)
                     ? 0
                     : static_cast<uint64_t>(-1);
@@ -2304,30 +2305,30 @@ Result handle_syscall(SyscallFrame& frame) {
         }
         case SystemCall::ProcessEventReceive: {
             process::Task* proc = process::current();
-            if (proc == nullptr || frame.rdi == 0) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (proc == nullptr || syscall::argument(frame, 0) == 0) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             process::ProcessEvent event{};
             int64_t result = process::receive_event(
                 *proc,
                 event,
-                (frame.rsi & 1u) != 0);
+                (syscall::argument(frame, 1) & 1u) != 0);
             if (result == 0 &&
-                !vm::copy_to_user(proc->cr3,
-                                  frame.rdi,
+                !vm::copy_to_user(proc->address_space,
+                                  syscall::argument(frame, 0),
                                   &event,
                                   sizeof(event))) {
                 result = -1;
             }
-            frame.rax = static_cast<uint64_t>(result);
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return result == 1 ? Result::Reschedule : Result::Continue;
         }
         case SystemCall::ProcessControl: {
             process::Task* proc = process::current();
             process::Task* target =
-                process::find_by_tid(static_cast<uint32_t>(frame.rdi));
-            uint32_t action = static_cast<uint32_t>(frame.rsi);
+                process::find_by_tid(static_cast<uint32_t>(syscall::argument(frame, 0)));
+            uint32_t action = static_cast<uint32_t>(syscall::argument(frame, 1));
             if (proc == nullptr || target == nullptr ||
                 (target->pid != proc->pid &&
                  !require_capability(
@@ -2338,11 +2339,11 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     target->tid,
                     action,
-                    static_cast<uint16_t>(frame.rdx))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                    static_cast<uint16_t>(syscall::argument(frame, 2)))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return target->pid == proc->pid &&
                            (action == 1 || action == 2)
                        ? Result::Reschedule
@@ -2351,23 +2352,23 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessWaitChild: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             int64_t result = process::wait_child(
                 *proc,
-                static_cast<uint32_t>(frame.rdi),
-                (frame.rsi & 1u) != 0);
-            frame.rax = static_cast<uint64_t>(result);
+                static_cast<uint32_t>(syscall::argument(frame, 0)),
+                (syscall::argument(frame, 1) & 1u) != 0);
+            syscall::result_register(frame) = static_cast<uint64_t>(result);
             return result == 0 ? Result::Reschedule : Result::Continue;
         }
         case SystemCall::ProcessSetGroup: {
             process::Task* proc = process::current();
             process::Task* target =
-                frame.rdi == 0
+                syscall::argument(frame, 0) == 0
                     ? proc
                     : process::find_by_tid(
-                          static_cast<uint32_t>(frame.rdi));
+                          static_cast<uint32_t>(syscall::argument(frame, 0)));
             bool own_child =
                 proc != nullptr && target != nullptr &&
                 target->resources != nullptr &&
@@ -2378,36 +2379,36 @@ Result handle_syscall(SyscallFrame& frame) {
                      *proc,
                      capabilities::CapabilityKind::ProcessControl,
                      frame))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = process::set_process_group(
+            syscall::result_register(frame) = process::set_process_group(
                             *proc,
                             target->tid,
-                            static_cast<uint32_t>(frame.rsi))
+                            static_cast<uint32_t>(syscall::argument(frame, 1)))
                             ? 0
                             : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ProcessGetGroup:
         case SystemCall::ProcessGetSession: {
-            SystemCall operation = static_cast<SystemCall>(frame.rax);
+            SystemCall operation = static_cast<SystemCall>(syscall::result_register(frame));
             process::Task* proc = process::current();
             process::Task* target =
-                frame.rdi == 0
+                syscall::argument(frame, 0) == 0
                     ? proc
                     : process::find_by_tid(
-                          static_cast<uint32_t>(frame.rdi));
+                          static_cast<uint32_t>(syscall::argument(frame, 0)));
             if (proc == nullptr || target == nullptr ||
                 (target->pid != proc->pid &&
                  !require_capability(
                      *proc,
                      capabilities::CapabilityKind::ProcessInspect,
                      frame))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax =
+            syscall::result_register(frame) =
                 operation == SystemCall::ProcessGetGroup
                     ? process::process_group_id(*target)
                     : process::session_id(*target);
@@ -2415,7 +2416,7 @@ Result handle_syscall(SyscallFrame& frame) {
         }
         case SystemCall::ProcessCreateSession: {
             process::Task* proc = process::current();
-            frame.rax =
+            syscall::result_register(frame) =
                 proc != nullptr && process::create_session(*proc)
                     ? static_cast<uint64_t>(proc->pid)
                     : static_cast<uint64_t>(-1);
@@ -2423,18 +2424,18 @@ Result handle_syscall(SyscallFrame& frame) {
         }
         case SystemCall::ProcessSetForeground: {
             process::Task* proc = process::current();
-            frame.rax =
+            syscall::result_register(frame) =
                 proc != nullptr &&
                         process::set_foreground_group(
                             *proc,
-                            static_cast<uint32_t>(frame.rdi))
+                            static_cast<uint32_t>(syscall::argument(frame, 0)))
                     ? 0
                     : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ProcessGetForeground: {
             process::Task* proc = process::current();
-            frame.rax =
+            syscall::result_register(frame) =
                 proc != nullptr
                     ? process::foreground_group(*proc)
                     : static_cast<uint64_t>(-1);
@@ -2445,11 +2446,11 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessGetUsage: {
             process::Task* proc = process::current();
             process::Task* target =
-                frame.rdi == 0
+                syscall::argument(frame, 0) == 0
                     ? proc
                     : process::find_by_tid(
-                          static_cast<uint32_t>(frame.rdi));
-            SystemCall operation = static_cast<SystemCall>(frame.rax);
+                          static_cast<uint32_t>(syscall::argument(frame, 0)));
+            SystemCall operation = static_cast<SystemCall>(syscall::result_register(frame));
             bool external =
                 proc != nullptr && target != nullptr &&
                 target->pid != proc->pid;
@@ -2457,18 +2458,18 @@ Result handle_syscall(SyscallFrame& frame) {
                 operation == SystemCall::ProcessSetLimits
                     ? capabilities::CapabilityKind::ProcessControl
                     : capabilities::CapabilityKind::ProcessInspect;
-            if (proc == nullptr || target == nullptr || frame.rsi == 0 ||
+            if (proc == nullptr || target == nullptr || syscall::argument(frame, 1) == 0 ||
                 (external &&
                  !require_capability(*proc, permission, frame))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             if (operation == SystemCall::ProcessSetLimits) {
                 process::ProcessLimits requested{};
                 process::ProcessLimits current{};
-                if (!vm::copy_from_user(proc->cr3,
+                if (!vm::copy_from_user(proc->address_space,
                                         &requested,
-                                        frame.rsi,
+                                        syscall::argument(frame, 1),
                                         sizeof(requested)) ||
                     !process::get_limits(*target, current) ||
                     (!external &&
@@ -2484,18 +2485,18 @@ Result handle_syscall(SyscallFrame& frame) {
                       requested.max_cpu_ticks >
                           current.max_cpu_ticks)) ||
                     !process::set_limits(*target, requested)) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 } else {
-                    frame.rax = 0;
+                    syscall::result_register(frame) = 0;
                 }
                 return Result::Continue;
             }
             if (operation == SystemCall::ProcessGetLimits) {
                 process::ProcessLimits limits{};
-                frame.rax =
+                syscall::result_register(frame) =
                     process::get_limits(*target, limits) &&
-                            vm::copy_to_user(proc->cr3,
-                                             frame.rsi,
+                            vm::copy_to_user(proc->address_space,
+                                             syscall::argument(frame, 1),
                                              &limits,
                                              sizeof(limits))
                         ? 0
@@ -2503,10 +2504,10 @@ Result handle_syscall(SyscallFrame& frame) {
                 return Result::Continue;
             }
             process::ProcessUsage usage{};
-            frame.rax =
+            syscall::result_register(frame) =
                 process::get_usage(*target, usage) &&
-                        vm::copy_to_user(proc->cr3,
-                                         frame.rsi,
+                        vm::copy_to_user(proc->address_space,
+                                         syscall::argument(frame, 1),
                                          &usage,
                                          sizeof(usage))
                     ? 0
@@ -2520,11 +2521,11 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::ProcessTrace,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t target = static_cast<uint32_t>(frame.rdi);
-            uint32_t operation = static_cast<uint32_t>(frame.rsi);
+            uint32_t target = static_cast<uint32_t>(syscall::argument(frame, 0));
+            uint32_t operation = static_cast<uint32_t>(syscall::argument(frame, 1));
             bool ok = false;
             switch (operation) {
                 case 1:
@@ -2535,15 +2536,15 @@ Result handle_syscall(SyscallFrame& frame) {
                     break;
                 case 3:
                     ok = process::trace_read_memory(
-                        *proc, target, frame.rdx, frame.r10, frame.r8);
+                        *proc, target, syscall::argument(frame, 2), syscall::argument(frame, 3), syscall::argument(frame, 4));
                     break;
                 case 4:
                     ok = process::trace_write_memory(
-                        *proc, target, frame.rdx, frame.r10, frame.r8);
+                        *proc, target, syscall::argument(frame, 2), syscall::argument(frame, 3), syscall::argument(frame, 4));
                     break;
                 case 5:
                     ok = process::trace_get_registers(
-                        *proc, target, frame.r10, frame.r8);
+                        *proc, target, syscall::argument(frame, 3), syscall::argument(frame, 4));
                     break;
                 case 6:
                     ok = process::trace_stopped(*proc, target);
@@ -2551,7 +2552,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 default:
                     break;
             }
-            frame.rax = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
             return Result::Continue;
         }
         case SystemCall::ChangeSlot: {
@@ -2561,11 +2562,11 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::GraphicalSession,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint32_t slot = static_cast<uint32_t>(frame.rdi);
-            frame.rax = descriptor::framebuffer_activate_for_process(*proc,
+            uint32_t slot = static_cast<uint32_t>(syscall::argument(frame, 0));
+            syscall::result_register(frame) = descriptor::framebuffer_activate_for_process(*proc,
                                                                       slot)
                             ? 0
                             : static_cast<uint64_t>(-1);
@@ -2577,18 +2578,18 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            users::User* backing_user = users::from_handle(frame.rdi);
-            if (frame.rdi != 0 && backing_user == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+            users::User* backing_user = users::from_handle(syscall::argument(frame, 0));
+            if (syscall::argument(frame, 0) != 0 && backing_user == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint64_t allowed_mask = frame.rsi;
+            uint64_t allowed_mask = syscall::argument(frame, 1);
             capabilities::Principal* principal =
                 capabilities::create_principal(backing_user, allowed_mask);
-            frame.rax = capabilities::principal_handle(principal);
+            syscall::result_register(frame) = capabilities::principal_handle(principal);
             return Result::Continue;
         }
         case SystemCall::PrincipalSet: {
@@ -2597,13 +2598,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             auto* principal =
-                capabilities::principal_acquire_from_handle(frame.rdi);
+                capabilities::principal_acquire_from_handle(syscall::argument(frame, 0));
             if (principal == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard resource_guard(proc->resources->lock);
@@ -2613,29 +2614,29 @@ Result handle_syscall(SyscallFrame& frame) {
             proc->resources->principal = principal;
             capabilities::cap_table_clear(proc->resources->cap_handles,
                                           capabilities::kMaxProcessCapabilities);
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::CapabilityGrant: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             capabilities::CapabilityKind kind{};
-            if (!capabilities::capability_from_value(frame.rdi, kind)) {
-                frame.rax = static_cast<uint64_t>(-1);
+            if (!capabilities::capability_from_value(syscall::argument(frame, 0), kind)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             sync::LockGuard resource_guard(proc->resources->lock);
             if (proc->resources->principal == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             capabilities::CapabilityToken* token =
                 capabilities::issue_token(*proc->resources->principal, kind);
             if (token == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             uint64_t handle = 0;
@@ -2644,27 +2645,27 @@ Result handle_syscall(SyscallFrame& frame) {
                                                 token,
                                                 handle)) {
                 capabilities::discard_unreferenced_token(token);
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            frame.rax = handle;
+            syscall::result_register(frame) = handle;
             return Result::Continue;
         }
         case SystemCall::CapabilityPass: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            process::Task* child = process::find_by_tid(static_cast<uint32_t>(frame.rdi));
-            const uint64_t* user_handles = reinterpret_cast<const uint64_t*>(frame.rsi);
-            size_t handle_count = static_cast<size_t>(frame.rdx & 0xFFFF);
+            process::Task* child = process::find_by_tid(static_cast<uint32_t>(syscall::argument(frame, 0)));
+            const uint64_t* user_handles = reinterpret_cast<const uint64_t*>(syscall::argument(frame, 1));
+            size_t handle_count = static_cast<size_t>(syscall::argument(frame, 2) & 0xFFFF);
             constexpr size_t kMaxHandles = 8;
             if (handle_count > kMaxHandles) {
                 handle_count = kMaxHandles;
             }
             if (child == nullptr || !child->has_context) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             bool own_child = child->resources != nullptr &&
@@ -2674,18 +2675,18 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::ProcessControl,
                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             ResourcePairGuard resource_guard(*proc->resources,
                                              *child->resources);
             uint64_t local_handles[kMaxHandles];
             if (handle_count > 0) {
-                if (!vm::copy_from_user(proc->cr3,
+                if (!vm::copy_from_user(proc->address_space,
                                         local_handles,
                                         reinterpret_cast<uint64_t>(user_handles),
                                         handle_count * sizeof(uint64_t))) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
                 if (!capabilities::cap_table_copy_handles(
@@ -2695,11 +2696,11 @@ Result handle_syscall(SyscallFrame& frame) {
                         capabilities::kMaxProcessCapabilities,
                         local_handles,
                         handle_count)) {
-                    frame.rax = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
                     return Result::Continue;
                 }
             }
-            frame.rax = 0;
+            syscall::result_register(frame) = 0;
             return Result::Continue;
         }
         case SystemCall::UserCreate: {
@@ -2708,20 +2709,20 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char name[32];
-            if (!vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rdi),
+            if (!vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       name,
                                       sizeof(name))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            uint64_t caps = frame.rsi;
+            uint64_t caps = syscall::argument(frame, 1);
             users::User* user = users::create(name, caps);
-            frame.rax = users::handle_for(user);
+            syscall::result_register(frame) = users::handle_for(user);
             return Result::Continue;
         }
         case SystemCall::UserFind: {
@@ -2730,19 +2731,19 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             char name[32];
-            if (!vm::copy_user_string(proc->cr3,
-                                      reinterpret_cast<const char*>(frame.rdi),
+            if (!vm::copy_user_string(proc->address_space,
+                                      reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       name,
                                       sizeof(name))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             users::User* user = users::find(name);
-            frame.rax = users::handle_for(user);
+            syscall::result_register(frame) = users::handle_for(user);
             return Result::Continue;
         }
         case SystemCall::UserBumpGeneration: {
@@ -2751,15 +2752,15 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            auto* user = users::from_handle(frame.rdi);
+            auto* user = users::from_handle(syscall::argument(frame, 0));
             if (user != nullptr) {
                 users::bump_generation(*user);
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
             } else {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
             }
             return Result::Continue;
         }
@@ -2769,28 +2770,28 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            auto* user = users::from_handle(frame.rdi);
-            const auto* user_salt = reinterpret_cast<const uint8_t*>(frame.rsi);
-            const auto* user_hash = reinterpret_cast<const uint8_t*>(frame.rdx);
-            uint32_t iterations = static_cast<uint32_t>(frame.r10);
+            auto* user = users::from_handle(syscall::argument(frame, 0));
+            const auto* user_salt = reinterpret_cast<const uint8_t*>(syscall::argument(frame, 1));
+            const auto* user_hash = reinterpret_cast<const uint8_t*>(syscall::argument(frame, 2));
+            uint32_t iterations = static_cast<uint32_t>(syscall::argument(frame, 3));
             uint8_t salt[16];
             uint8_t hash[32];
             if (user == nullptr ||
-                !vm::copy_from_user(proc->cr3,
+                !vm::copy_from_user(proc->address_space,
                                     salt,
                                     reinterpret_cast<uint64_t>(user_salt),
                                     sizeof(salt)) ||
-                !vm::copy_from_user(proc->cr3,
+                !vm::copy_from_user(proc->address_space,
                                     hash,
                                     reinterpret_cast<uint64_t>(user_hash),
                                     sizeof(hash)) ||
                 !users::set_password(*user, salt, hash, iterations)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
             } else {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
             }
             return Result::Continue;
         }
@@ -2800,18 +2801,18 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
-            auto* user = users::from_handle(frame.rdi);
-            auto* user_info = reinterpret_cast<syscall::UserInfo*>(frame.rsi);
+            auto* user = users::from_handle(syscall::argument(frame, 0));
+            auto* user_info = reinterpret_cast<syscall::UserInfo*>(syscall::argument(frame, 1));
             if (user == nullptr || user_info == nullptr) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             users::UserInfo snapshot{};
             if (!users::snapshot_info(*user, snapshot)) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
                 return Result::Continue;
             }
             syscall::UserInfo info{};
@@ -2827,19 +2828,21 @@ Result handle_syscall(SyscallFrame& frame) {
             info.generation = snapshot.generation;
             info.password_set = snapshot.password_set;
             info.active = snapshot.active;
-            if (!vm::copy_to_user(proc->cr3,
+            if (!vm::copy_to_user(proc->address_space,
                                   reinterpret_cast<uint64_t>(user_info),
                                   &info,
                                   sizeof(info))) {
-                frame.rax = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-1);
             } else {
-                frame.rax = 0;
+                syscall::result_register(frame) = 0;
             }
             return Result::Continue;
         }
         default: {
-            log_message(LogLevel::Warn, "Unhandled syscall %llx", frame.rax);
-            frame.rax = static_cast<uint64_t>(-1);
+            log_message(LogLevel::Warn,
+                        "Unhandled syscall %llx",
+                        syscall::syscall_number(frame));
+            syscall::result_register(frame) = static_cast<uint64_t>(-1);
             return Result::Continue;
         }
     }

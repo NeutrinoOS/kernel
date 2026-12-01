@@ -12,6 +12,7 @@
 #include "drivers/fs/fat32/driver.hpp"
 #include "drivers/fs/neufs/driver.hpp"
 #include "kernel/descriptor.hpp"
+#include "platform/hardware.hpp"
 
 namespace fs {
 namespace {
@@ -36,7 +37,9 @@ void ensure_builtins_registered() {
     register_ramdisk_block_device_provider();
     register_ahci_block_device_provider();
     register_sdhci_block_device_provider();
-    register_ide_block_device_provider();
+    if constexpr (platform::hardware::legacy_pc) {
+        register_ide_block_device_provider();
+    }
     register_usb_mass_storage_block_device_provider();
     register_neufs_filesystem_driver();
     register_fat32_filesystem_driver();

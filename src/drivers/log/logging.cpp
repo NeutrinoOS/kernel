@@ -1,4 +1,5 @@
 #include "logging.hpp"
+#include "platform/cpu.hpp"
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -51,7 +52,7 @@ uint32_t level_color(LogLevel level) {
 
 void lock_console() {
     while (__atomic_test_and_set(&g_console_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 

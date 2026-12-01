@@ -3,19 +3,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform/cpu.hpp"
+#include "platform/io.hpp"
+
 namespace {
 
 constexpr uint16_t COM1_PORT = 0x3F8;
-
-inline void outb(uint16_t port, uint8_t value) {
-    asm volatile("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
-inline uint8_t inb(uint16_t port) {
-    uint8_t value;
-    asm volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
-}
 
 bool g_initialized = false;
 
@@ -28,13 +21,13 @@ void init() {
         return;
     }
 
-    outb(COM1_PORT + 1, 0x00);  // disable interrupts
-    outb(COM1_PORT + 3, 0x80);  // enable DLAB
-    outb(COM1_PORT + 0, 0x03);  // divisor low (38400 baud)
-    outb(COM1_PORT + 1, 0x00);  // divisor high
-    outb(COM1_PORT + 3, 0x03);  // 8 bits, no parity, one stop
-    outb(COM1_PORT + 2, 0xC7);  // enable FIFO, clear, 14-byte threshold
-    outb(COM1_PORT + 4, 0x0B);  // IRQs enabled, RTS/DSR set
+    platform::io::write8(COM1_PORT + 1, 0x00);  // disable interrupts
+    platform::io::write8(COM1_PORT + 3, 0x80);  // enable DLAB
+    platform::io::write8(COM1_PORT + 0, 0x03);  // divisor low (38400 baud)
+    platform::io::write8(COM1_PORT + 1, 0x00);  // divisor high
+    platform::io::write8(COM1_PORT + 3, 0x03);  // 8 bits, no parity, one stop
+    platform::io::write8(COM1_PORT + 2, 0xC7);  // enable FIFO, clear
+    platform::io::write8(COM1_PORT + 4, 0x0B);  // IRQs enabled, RTS/DSR set
 
     g_initialized = true;
 }
@@ -48,10 +41,10 @@ void write_char(char c) {
         write_char('\r');
     }
 
-    while ((inb(COM1_PORT + 5) & 0x20) == 0) {
-        asm volatile("pause");
+    while ((platform::io::read8(COM1_PORT + 5) & 0x20) == 0) {
+        platform::cpu::relax();
     }
-    outb(COM1_PORT, static_cast<uint8_t>(c));
+    platform::io::write8(COM1_PORT, static_cast<uint8_t>(c));
 }
 
 void write(const char* data, size_t len) {
@@ -75,16 +68,17 @@ size_t read(char* buffer, size_t len) {
     }
     size_t read_count = 0;
     while (read_count < len) {
-        if ((inb(COM1_PORT + 5) & 0x01) == 0) {
+        if ((platform::io::read8(COM1_PORT + 5) & 0x01) == 0) {
             break;
         }
-        buffer[read_count++] = static_cast<char>(inb(COM1_PORT));
+        buffer[read_count++] =
+            static_cast<char>(platform::io::read8(COM1_PORT));
     }
     return read_count;
 }
 
 bool data_available() {
-    return (inb(COM1_PORT + 5) & 0x01) != 0;
+    return (platform::io::read8(COM1_PORT + 5) & 0x01) != 0;
 }
 
 }  // namespace serial

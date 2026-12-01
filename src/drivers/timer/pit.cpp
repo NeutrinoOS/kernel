@@ -1,6 +1,6 @@
 #include "pit.hpp"
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 #include "../interrupts/pic.hpp"
 
 namespace {
@@ -23,12 +23,12 @@ void init(uint32_t frequency_hz) {
         divisor = 1;
     }
 
-    outb(PIT_COMMAND, 0x36);
-    outb(PIT_CHANNEL0, static_cast<uint8_t>(divisor & 0xFF));
-    outb(PIT_CHANNEL0, static_cast<uint8_t>((divisor >> 8) & 0xFF));
+    platform::io::write8(PIT_COMMAND, 0x36);
+    platform::io::write8(PIT_CHANNEL0, static_cast<uint8_t>(divisor & 0xFF));
+    platform::io::write8(PIT_CHANNEL0,
+                         static_cast<uint8_t>((divisor >> 8) & 0xFF));
 
     pic::set_mask(0, false);  // ensure timer IRQ is unmasked
 }
 
 }  // namespace pit
-

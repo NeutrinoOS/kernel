@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/fs/block_device.hpp"
 #include "drivers/fs/mount_manager.hpp"
 #include "drivers/limine/limine_requests.hpp"

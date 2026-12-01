@@ -220,7 +220,7 @@ bool open(process::Task& proc,
     }
 
     char service[descriptor_defs::kServiceIdLength];
-    if (!vm::copy_user_string(proc.cr3,
+    if (!vm::copy_user_string(proc.address_space,
                               reinterpret_cast<const char*>(name_ptr),
                               service,
                               sizeof(service)) ||

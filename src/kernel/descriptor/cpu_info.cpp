@@ -1,7 +1,7 @@
 #include "../descriptor.hpp"
 
-#include "../../arch/x86_64/cpu_features.hpp"
-#include "../../arch/x86_64/percpu.hpp"
+#include "platform/features.hpp"
+#include "platform/percpu.hpp"
 #include "../../lib/mem.hpp"
 
 namespace descriptor {

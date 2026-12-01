@@ -1,6 +1,7 @@
 #include "drivers/storage/sdhci.hpp"
+#include "platform/cpu.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/log/logging.hpp"
 #include "drivers/pci/pci.hpp"
 #include "kernel/memory/physical_allocator.hpp"
@@ -187,7 +188,7 @@ alignas(4) uint8_t g_ext_csd[512];
 constexpr IdentifyInfo kEmptyIdentifyInfo = {false, "", 0, false};
 
 void cpu_relax() {
-    asm volatile("pause");
+    platform::cpu::relax();
 }
 
 void lock_device(DeviceState& device) {
@@ -541,7 +542,7 @@ bool build_adma2_table(DeviceState& device, void* buffer, size_t byte_count) {
         }
 
         uint64_t phys = 0;
-        if (!paging_resolve_cr3(paging_kernel_cr3(), virt, phys)) {
+        if (!paging_resolve_in_address_space(paging_kernel_address_space(), virt, phys)) {
             return false;
         }
 

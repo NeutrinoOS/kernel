@@ -1,6 +1,6 @@
 #include "pic.hpp"
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 
 namespace {
 
@@ -15,8 +15,8 @@ uint8_t g_master_mask = 0xFF;
 uint8_t g_slave_mask  = 0xFF;
 
 void apply_masks() {
-    outb(PIC1_DATA, g_master_mask);
-    outb(PIC2_DATA, g_slave_mask);
+    platform::io::write8(PIC1_DATA, g_master_mask);
+    platform::io::write8(PIC2_DATA, g_slave_mask);
 }
 
 }  // namespace
@@ -24,28 +24,28 @@ void apply_masks() {
 namespace pic {
 
 void init() {
-    g_master_mask = inb(PIC1_DATA);
-    g_slave_mask = inb(PIC2_DATA);
+    g_master_mask = platform::io::read8(PIC1_DATA);
+    g_slave_mask = platform::io::read8(PIC2_DATA);
 
-    outb(PIC1_COMMAND, 0x11);
-    io_wait();
-    outb(PIC2_COMMAND, 0x11);
-    io_wait();
+    platform::io::write8(PIC1_COMMAND, 0x11);
+    platform::io::wait();
+    platform::io::write8(PIC2_COMMAND, 0x11);
+    platform::io::wait();
 
-    outb(PIC1_DATA, 0x20);
-    io_wait();
-    outb(PIC2_DATA, 0x28);
-    io_wait();
+    platform::io::write8(PIC1_DATA, 0x20);
+    platform::io::wait();
+    platform::io::write8(PIC2_DATA, 0x28);
+    platform::io::wait();
 
-    outb(PIC1_DATA, 0x04);
-    io_wait();
-    outb(PIC2_DATA, 0x02);
-    io_wait();
+    platform::io::write8(PIC1_DATA, 0x04);
+    platform::io::wait();
+    platform::io::write8(PIC2_DATA, 0x02);
+    platform::io::wait();
 
-    outb(PIC1_DATA, 0x01);
-    io_wait();
-    outb(PIC2_DATA, 0x01);
-    io_wait();
+    platform::io::write8(PIC1_DATA, 0x01);
+    platform::io::wait();
+    platform::io::write8(PIC2_DATA, 0x01);
+    platform::io::wait();
 
     g_master_mask = 0xFE;  // unmask IRQ0 only
     g_slave_mask = 0xFF;
@@ -54,9 +54,9 @@ void init() {
 
 void send_eoi(uint8_t irq) {
     if (irq >= 8) {
-        outb(PIC2_COMMAND, PIC_EOI);
+        platform::io::write8(PIC2_COMMAND, PIC_EOI);
     }
-    outb(PIC1_COMMAND, PIC_EOI);
+    platform::io::write8(PIC1_COMMAND, PIC_EOI);
 }
 
 void set_mask(uint8_t irq, bool masked) {
@@ -78,4 +78,3 @@ void set_mask(uint8_t irq, bool masked) {
 }
 
 }  // namespace pic
-

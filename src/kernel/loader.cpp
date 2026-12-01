@@ -2,7 +2,8 @@
 
 #include "drivers/log/logging.hpp"
 #include "lib/mem.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
+#include "platform/elf.hpp"
 #include "fs/vfs.hpp"
 #include "kernel/memory/physical_allocator.hpp"
 #include "kernel/sync.hpp"
@@ -42,7 +43,6 @@ enum : uint8_t {
 enum : uint16_t {
     ET_EXEC = 2,
     ET_DYN = 3,
-    EM_X86_64 = 62,
 };
 
 enum : uint32_t {
@@ -130,13 +130,6 @@ enum : int64_t {
     DT_JMPREL = 23,
 };
 
-enum : uint32_t {
-    R_X86_64_64 = 1,
-    R_X86_64_GLOB_DAT = 6,
-    R_X86_64_JUMP_SLOT = 7,
-    R_X86_64_RELATIVE = 8,
-};
-
 enum : uint16_t {
     SHN_UNDEF = 0,
 };
@@ -195,7 +188,7 @@ struct LoadedObject {
 
 struct DynamicObjectSet {
     sync::SpinLock lock;
-    uint64_t cr3;
+    AddressSpaceHandle address_space;
     size_t object_count;
     LoadedObject* objects;
 };
@@ -203,10 +196,10 @@ struct DynamicObjectSet {
 DynamicObjectSet g_dynamic_objects[process::kMaxTasks];
 sync::SpinLock g_dynamic_objects_lock;
 
-DynamicObjectSet* dynamic_object_set(uint64_t cr3, bool create) {
+DynamicObjectSet* dynamic_object_set(AddressSpaceHandle address_space, bool create) {
     sync::LockGuard guard(g_dynamic_objects_lock);
     for (size_t i = 0; i < process::kMaxTasks; ++i) {
-        if (g_dynamic_objects[i].cr3 == cr3) {
+        if (g_dynamic_objects[i].address_space == address_space) {
             return &g_dynamic_objects[i];
         }
     }
@@ -214,8 +207,8 @@ DynamicObjectSet* dynamic_object_set(uint64_t cr3, bool create) {
         return nullptr;
     }
     for (size_t i = 0; i < process::kMaxTasks; ++i) {
-        if (g_dynamic_objects[i].cr3 == 0) {
-            g_dynamic_objects[i].cr3 = cr3;
+        if (g_dynamic_objects[i].address_space == 0) {
+            g_dynamic_objects[i].address_space = address_space;
             return &g_dynamic_objects[i];
         }
     }
@@ -244,7 +237,7 @@ bool mapping_within_process_limit(const process::Task& proc, size_t length) {
     if (proc.resources == nullptr || length == 0) {
         return false;
     }
-    vm::Usage usage = vm::usage(proc.cr3);
+    vm::Usage usage = vm::usage(proc.address_space);
     uint64_t limit = proc.resources->limits.max_virtual_bytes;
     return usage.virtual_bytes <= limit &&
            static_cast<uint64_t>(length) <= limit - usage.virtual_bytes;
@@ -374,7 +367,7 @@ bool setup_user_stack(process::Task& proc) {
     // Keep enough headroom for callers without adopting FFmpeg's 1 MiB
     // pthread default for every process. allocate_user_stack() retains an
     // unmapped guard page below this region.
-    proc.stack_region = vm::allocate_user_stack(proc.cr3,
+    proc.stack_region = vm::allocate_user_stack(proc.address_space,
                                                  kDefaultMainStackSize);
     if (proc.stack_region.top == 0) {
         log_message(LogLevel::Error,
@@ -390,7 +383,7 @@ bool setup_user_stack(process::Task& proc) {
 bool load_flat_binary(const loader::ProgramImage& image,
                       process::Task& proc) {
     uint64_t entry_point = 0;
-    proc.code_region = vm::map_user_code(proc.cr3,
+    proc.code_region = vm::map_user_code(proc.address_space,
                                          image.data,
                                          image.size,
                                          image.entry_offset, entry_point);
@@ -421,7 +414,7 @@ bool validate_elf_header(const Elf64Ehdr& header) {
         return false;
     }
 
-    if (header.machine != EM_X86_64 || header.version != 1) {
+    if (header.machine != platform::elf::machine || header.version != 1) {
         log_message(LogLevel::Error,
                     "Loader: unsupported ELF target");
         return false;
@@ -746,7 +739,7 @@ bool read_object_vaddr(const LoadedObject& object,
                        size_t length) {
     uint64_t address = 0;
     return object_vaddr_to_user(object, vaddr, length, address) &&
-           vm::copy_from_user(proc.cr3, out, address, length);
+           vm::copy_from_user(proc.address_space, out, address, length);
 }
 
 bool copy_dynamic_string(const LoadedObject& object,
@@ -1035,7 +1028,7 @@ bool map_elf_object(const loader::ProgramImage& image,
         return false;
     }
     vm::Region region =
-        vm::allocate_user_region(proc.cr3, static_cast<size_t>(aligned_span));
+        vm::allocate_user_region(proc.address_space, static_cast<size_t>(aligned_span));
     if (region.base == 0) {
         log_message(LogLevel::Error,
                     "Loader: failed to allocate ELF object region");
@@ -1050,7 +1043,7 @@ bool map_elf_object(const loader::ProgramImage& image,
         }
         uint64_t dest = load_bias + ph->vaddr;
         if (ph->filesz != 0) {
-            if (!vm::copy_to_user(proc.cr3,
+            if (!vm::copy_to_user(proc.address_space,
                                   dest,
                                   image.data + ph->offset,
                                   static_cast<size_t>(ph->filesz))) {
@@ -1062,7 +1055,7 @@ bool map_elf_object(const loader::ProgramImage& image,
         if (ph->memsz > ph->filesz) {
             uint64_t bss_base = dest + ph->filesz;
             size_t bss_len = static_cast<size_t>(ph->memsz - ph->filesz);
-            if (!vm::fill_user(proc.cr3, bss_base, 0, bss_len)) {
+            if (!vm::fill_user(proc.address_space, bss_base, 0, bss_len)) {
                 log_message(LogLevel::Error,
                             "Loader: failed to clear ELF object segment");
                 return false;
@@ -1189,7 +1182,7 @@ bool map_elf_object_file(const char* path,
                         "Loader: shared object exceeds process virtual-memory limit");
             break;
         }
-        region = vm::allocate_user_region(proc.cr3, region_size);
+        region = vm::allocate_user_region(proc.address_space, region_size);
         if (region.base == 0) {
             log_message(LogLevel::Error,
                         "Loader: failed to allocate shared object region %s",
@@ -1223,7 +1216,7 @@ bool map_elf_object_file(const char* path,
                                 ph.offset + copied_bytes,
                                 buffer,
                                 chunk) ||
-                    !vm::copy_to_user(proc.cr3,
+                    !vm::copy_to_user(proc.address_space,
                                       load_bias + ph.vaddr + copied_bytes,
                                       buffer,
                                       chunk)) {
@@ -1233,7 +1226,7 @@ bool map_elf_object_file(const char* path,
                 copied_bytes += chunk;
             }
             if (copied && ph.memsz > ph.filesz &&
-                !vm::fill_user(proc.cr3,
+                !vm::fill_user(proc.address_space,
                                load_bias + ph.vaddr + ph.filesz,
                                0,
                                static_cast<size_t>(ph.memsz - ph.filesz))) {
@@ -1271,7 +1264,7 @@ bool map_elf_object_file(const char* path,
     memory::free_kernel(phdrs);
     vfs::close_file(file);
     if (!loaded) {
-        vm::release_user_region(proc.cr3, region);
+        vm::release_user_region(proc.address_space, region);
     }
     return loaded;
 }
@@ -1318,11 +1311,11 @@ bool protect_object_pages_from_headers(const LoadedObject& object,
             return false;
         }
         uint64_t address = object.load_bias + page;
-        if (!vm::set_user_region_writable(proc.cr3,
+        if (!vm::set_user_region_writable(proc.address_space,
                                           address,
                                           kPageSize,
                                           writable) ||
-            !vm::set_user_region_executable(proc.cr3,
+            !vm::set_user_region_executable(proc.address_space,
                                             address,
                                             kPageSize,
                                             executable)) {
@@ -1410,12 +1403,12 @@ bool apply_relocation(const LoadedObject& object,
     uint64_t value = 0;
 
     switch (type) {
-        case R_X86_64_RELATIVE:
+        case platform::elf::relative:
             value = object.load_bias + static_cast<uint64_t>(rela.addend);
             break;
-        case R_X86_64_64:
-        case R_X86_64_GLOB_DAT:
-        case R_X86_64_JUMP_SLOT: {
+        case platform::elf::absolute64:
+        case platform::elf::global_data:
+        case platform::elf::jump_slot: {
             Elf64Sym sym{};
             if (!read_dynsym(object, sym_index, proc, sym)) {
                 log_message(LogLevel::Error,
@@ -1453,7 +1446,7 @@ bool apply_relocation(const LoadedObject& object,
     }
 
     uint64_t target = object.load_bias + rela.offset;
-    if (!vm::copy_to_user(proc.cr3, target, &value, sizeof(value))) {
+    if (!vm::copy_to_user(proc.address_space, target, &value, sizeof(value))) {
         log_message(LogLevel::Error,
                     "Loader: failed to apply dynamic relocation");
         return false;
@@ -1620,7 +1613,7 @@ void free_dependency_images(LoadedObject* objects, size_t object_count) {
 bool remember_dynamic_objects(process::Task& proc,
                             const LoadedObject* objects,
                             size_t object_count) {
-    DynamicObjectSet* set = dynamic_object_set(proc.cr3, true);
+    DynamicObjectSet* set = dynamic_object_set(proc.address_space, true);
     if (set == nullptr || object_count > kMaxSharedObjects) {
         return false;
     }
@@ -1651,7 +1644,7 @@ void release_object_regions(LoadedObject* objects,
                             size_t object_count,
                             process::Task& proc) {
     for (size_t i = first; i < object_count; ++i) {
-        vm::release_user_region(proc.cr3, objects[i].region);
+        vm::release_user_region(proc.address_space, objects[i].region);
         objects[i].region = {};
     }
 }
@@ -1735,13 +1728,13 @@ bool load_dynamic_elf_binary(const loader::ProgramImage& image,
     uint64_t entry_page = align_down(entry_va, kPageSize);
     uint64_t entry_phys = 0;
     uint64_t entry_flags = 0;
-    if (paging_resolve_cr3(proc.cr3, entry_va, entry_phys) &&
-        paging_flags_cr3(proc.cr3, entry_va, entry_flags) &&
+    if (paging_resolve_in_address_space(proc.address_space, entry_va, entry_phys) &&
+        paging_flags_in_address_space(proc.address_space, entry_va, entry_flags) &&
         (entry_flags & PAGE_FLAG_WRITE) != 0) {
         log_message(LogLevel::Warn,
                     "Loader: dynamic entry page writable, forcing readonly va=%016llx",
                     static_cast<unsigned long long>(entry_page));
-        if (!vm::set_user_region_writable(proc.cr3,
+        if (!vm::set_user_region_writable(proc.address_space,
                                           entry_page,
                                           kPageSize,
                                           false)) {
@@ -1856,7 +1849,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
     uint64_t aligned_span = aligned_max - aligned_min;
 
     vm::Region region =
-        vm::allocate_user_region(proc.cr3, static_cast<size_t>(aligned_span));
+        vm::allocate_user_region(proc.address_space, static_cast<size_t>(aligned_span));
     if (region.base == 0) {
         log_message(LogLevel::Error,
                     "Loader: failed to allocate region for ELF process %u",
@@ -1876,7 +1869,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
         uint64_t dest = load_bias + ph->vaddr;
         if (ph->filesz != 0) {
             const uint8_t* src = image.data + ph->offset;
-            if (!vm::copy_to_user(proc.cr3,
+            if (!vm::copy_to_user(proc.address_space,
                                   dest,
                                   src,
                                   static_cast<size_t>(ph->filesz))) {
@@ -1889,7 +1882,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
         if (ph->memsz > ph->filesz) {
             uint64_t bss_base = dest + ph->filesz;
             size_t bss_len = static_cast<size_t>(ph->memsz - ph->filesz);
-            if (!vm::fill_user(proc.cr3, bss_base, 0, bss_len)) {
+            if (!vm::fill_user(proc.address_space, bss_base, 0, bss_len)) {
                 log_message(LogLevel::Error,
                             "Loader: failed to clear ELF segment %u",
                             static_cast<unsigned int>(i));
@@ -1910,7 +1903,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
             Elf64Dyn dyn{};
             uint64_t dyn_addr =
                 load_bias + dynamic_phdr->vaddr + (i * sizeof(Elf64Dyn));
-            if (!vm::copy_from_user(proc.cr3,
+            if (!vm::copy_from_user(proc.address_space,
                                     &dyn,
                                     dyn_addr,
                                     sizeof(Elf64Dyn))) {
@@ -1950,7 +1943,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
             for (size_t i = 0; i < rela_count; ++i) {
                 Elf64Rela rela{};
                 uint64_t entry_addr = load_bias + rela_addr + (i * rela_ent);
-                if (!vm::copy_from_user(proc.cr3,
+                if (!vm::copy_from_user(proc.address_space,
                                         &rela,
                                         entry_addr,
                                         sizeof(Elf64Rela))) {
@@ -1960,11 +1953,11 @@ bool load_elf_binary(const loader::ProgramImage& image,
                 }
                 uint32_t type = static_cast<uint32_t>(rela.info & 0xFFFFFFFFu);
                 switch (type) {
-                    case R_X86_64_RELATIVE: {
+                    case platform::elf::relative: {
                         uint64_t value =
                             load_bias + static_cast<uint64_t>(rela.addend);
                         uint64_t target = load_bias + rela.offset;
-                        if (!vm::copy_to_user(proc.cr3,
+                        if (!vm::copy_to_user(proc.address_space,
                                               target,
                                               &value,
                                               sizeof(value))) {
@@ -2024,11 +2017,11 @@ bool load_elf_binary(const loader::ProgramImage& image,
         }
 
         uint64_t page_addr = load_bias + page;
-        if (!vm::set_user_region_writable(proc.cr3,
+        if (!vm::set_user_region_writable(proc.address_space,
                                           page_addr,
                                           kPageSize,
                                           writable) ||
-            !vm::set_user_region_executable(proc.cr3,
+            !vm::set_user_region_executable(proc.address_space,
                                             page_addr,
                                             kPageSize,
                                             executable)) {
@@ -2043,15 +2036,15 @@ bool load_elf_binary(const loader::ProgramImage& image,
     uint64_t entry_page = align_down(entry_va, kPageSize);
     uint64_t entry_phys = 0;
     uint64_t entry_flags = 0;
-    if (paging_resolve_cr3(proc.cr3, entry_va, entry_phys) &&
-        paging_flags_cr3(proc.cr3, entry_va, entry_flags)) {
+    if (paging_resolve_in_address_space(proc.address_space, entry_va, entry_phys) &&
+        paging_flags_in_address_space(proc.address_space, entry_va, entry_flags)) {
         if ((entry_flags & PAGE_FLAG_WRITE) != 0) {
             log_message(LogLevel::Warn,
                         "Loader: entry page still writable, forcing readonly pid=%u va=%016llx flags=%016llx",
                         static_cast<unsigned int>(proc.pid),
                         static_cast<unsigned long long>(entry_page),
                         static_cast<unsigned long long>(entry_flags));
-            if (!vm::set_user_region_writable(proc.cr3,
+            if (!vm::set_user_region_writable(proc.address_space,
                                               entry_page,
                                               kPageSize,
                                               false)) {
@@ -2060,7 +2053,7 @@ bool load_elf_binary(const loader::ProgramImage& image,
                             static_cast<unsigned long long>(entry_page));
                 return false;
             }
-            paging_flags_cr3(proc.cr3, entry_va, entry_flags);
+            paging_flags_in_address_space(proc.address_space, entry_va, entry_flags);
         }
     }
 
@@ -2141,14 +2134,14 @@ bool load_static_elf_file(vfs::FileHandle& file,
         return false;
     }
     size_t span = static_cast<size_t>(aligned_max - aligned_min);
-    vm::Usage usage = vm::usage(proc.cr3);
+    vm::Usage usage = vm::usage(proc.address_space);
     uint64_t limit = proc.resources->limits.max_virtual_bytes;
     if (usage.virtual_bytes > limit || span > limit - usage.virtual_bytes) {
         log_message(LogLevel::Error,
                     "Loader: executable exceeds process virtual-memory limit");
         return false;
     }
-    vm::Region region = vm::allocate_user_region(proc.cr3, span);
+    vm::Region region = vm::allocate_user_region(proc.address_space, span);
     if (region.base == 0) {
         return false;
     }
@@ -2169,7 +2162,7 @@ bool load_static_elf_file(vfs::FileHandle& file,
             size_t chunk = static_cast<size_t>(ph.filesz - copied_bytes);
             if (chunk > kStreamChunk) chunk = kStreamChunk;
             if (!read_exact(file, ph.offset + copied_bytes, buffer, chunk) ||
-                !vm::copy_to_user(proc.cr3,
+                !vm::copy_to_user(proc.address_space,
                                   load_bias + ph.vaddr + copied_bytes,
                                   buffer,
                                   chunk)) {
@@ -2179,7 +2172,7 @@ bool load_static_elf_file(vfs::FileHandle& file,
             copied_bytes += chunk;
         }
         if (copied && ph.memsz > ph.filesz &&
-            !vm::fill_user(proc.cr3,
+            !vm::fill_user(proc.address_space,
                            load_bias + ph.vaddr + ph.filesz,
                            0,
                            static_cast<size_t>(ph.memsz - ph.filesz))) {
@@ -2207,7 +2200,7 @@ bool load_static_elf_file(vfs::FileHandle& file,
         for (size_t i = 0; i < dyn_count; ++i) {
             Elf64Dyn dyn{};
             if (!vm::copy_from_user(
-                    proc.cr3,
+                    proc.address_space,
                     &dyn,
                     load_bias + dynamic_phdr->vaddr + i * sizeof(dyn),
                     sizeof(dyn))) {
@@ -2226,11 +2219,11 @@ bool load_static_elf_file(vfs::FileHandle& file,
             size_t count = static_cast<size_t>(rela_size / rela_ent);
             for (size_t i = 0; i < count; ++i) {
                 Elf64Rela rela{};
-                if (!vm::copy_from_user(proc.cr3,
+                if (!vm::copy_from_user(proc.address_space,
                                         &rela,
                                         load_bias + rela_addr + i * rela_ent,
                                         sizeof(rela)) ||
-                    static_cast<uint32_t>(rela.info) != R_X86_64_RELATIVE) {
+                    static_cast<uint32_t>(rela.info) != platform::elf::relative) {
                     log_message(LogLevel::Error,
                                 "Loader: unsupported streamed ELF relocation");
                     return false;
@@ -2243,7 +2236,7 @@ bool load_static_elf_file(vfs::FileHandle& file,
                 }
                 uint64_t value =
                     load_bias + static_cast<uint64_t>(rela.addend);
-                if (!vm::copy_to_user(proc.cr3,
+                if (!vm::copy_to_user(proc.address_space,
                                       load_bias + rela.offset,
                                       &value,
                                       sizeof(value))) {
@@ -2275,9 +2268,9 @@ bool load_static_elf_file(vfs::FileHandle& file,
         }
         uint64_t address = load_bias + page;
         if (!vm::set_user_region_writable(
-                proc.cr3, address, kPageSize, writable) ||
+                proc.address_space, address, kPageSize, writable) ||
             !vm::set_user_region_executable(
-                proc.cr3, address, kPageSize, executable)) {
+                proc.address_space, address, kPageSize, executable)) {
             return false;
         }
     }
@@ -2340,7 +2333,7 @@ uint64_t dynamic_load(process::Task& proc, const char* path) {
         return 0;
     }
 
-    DynamicObjectSet* set = dynamic_object_set(proc.cr3, true);
+    DynamicObjectSet* set = dynamic_object_set(proc.address_space, true);
     if (set == nullptr) {
         return 0;
     }
@@ -2436,7 +2429,7 @@ uint64_t dynamic_symbol(process::Task& proc,
     if (symbol == nullptr || symbol[0] == '\0') {
         return 0;
     }
-    DynamicObjectSet* set = dynamic_object_set(proc.cr3, false);
+    DynamicObjectSet* set = dynamic_object_set(proc.address_space, false);
     if (set == nullptr) {
         return 0;
     }
@@ -2464,7 +2457,7 @@ uint64_t dynamic_symbol(process::Task& proc,
 }
 
 bool dynamic_close(process::Task& proc, uint64_t handle) {
-    DynamicObjectSet* set = dynamic_object_set(proc.cr3, false);
+    DynamicObjectSet* set = dynamic_object_set(proc.address_space, false);
     if (set == nullptr || handle == 0) {
         return false;
     }
@@ -2480,7 +2473,7 @@ bool dynamic_close(process::Task& proc, uint64_t handle) {
 }
 
 void release_dynamic_objects(process::Task& proc) {
-    DynamicObjectSet* set = dynamic_object_set(proc.cr3, false);
+    DynamicObjectSet* set = dynamic_object_set(proc.address_space, false);
     if (set == nullptr) {
         return;
     }
@@ -2491,7 +2484,7 @@ void release_dynamic_objects(process::Task& proc) {
     memory::free_kernel(set->objects);
     set->objects = nullptr;
     set->object_count = 0;
-    set->cr3 = 0;
+    set->address_space = 0;
 }
 
 bool load_into_process(const ProgramImage& image, process::Task& proc) {

@@ -3,6 +3,7 @@
 #include "drivers/interrupts/ioapic.hpp"
 #include "kernel/error.hpp"
 #include "kernel/sync.hpp"
+#include "platform/hardware.hpp"
 
 namespace {
 
@@ -73,6 +74,12 @@ bool dispatch(uint8_t vector) {
 }
 
 bool register_isa_irq(uint8_t irq, IrqHandler handler, uint8_t* out_vector) {
+    if constexpr (!platform::hardware::legacy_pc) {
+        (void)irq;
+        (void)handler;
+        (void)out_vector;
+        return false;
+    }
     if (irq >= 16 || handler == nullptr) return false;
     uint8_t vector = 0;
     {

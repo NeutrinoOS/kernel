@@ -1,9 +1,10 @@
 #include "block_cache.hpp"
+#include "platform/cpu.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/log/logging.hpp"
 #include "kernel/error.hpp"
 #include "kernel/memory/physical_allocator.hpp"
@@ -87,7 +88,7 @@ bool cache_enabled() {
 
 void lock() {
     while (__atomic_test_and_set(&g_cache_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -130,7 +131,7 @@ private:
 
 void lock_mode() {
     while (__atomic_test_and_set(&g_mode_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -149,7 +150,7 @@ const void* byte_offset(const void* ptr, size_t offset) {
 
 void lock_io(CachedDevice& cached) {
     while (__atomic_test_and_set(&cached.io_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -651,7 +652,7 @@ bool flush_all() {
         }
         if (!has_dirty) return true;
         if (failed_any && !flushed_any) return false;
-        if (has_in_flight && !flushed_any) asm volatile("pause");
+        if (has_in_flight && !flushed_any) platform::cpu::relax();
     }
 }
 
@@ -666,7 +667,7 @@ void set_enabled(bool enabled) {
             bool idle = g_active_cached_ops == 0;
             unlock();
             if (idle) break;
-            asm volatile("pause");
+            platform::cpu::relax();
         }
         (void)flush_all();
         (void)reclaim_clean_pages(static_cast<size_t>(-1));

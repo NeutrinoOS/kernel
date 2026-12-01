@@ -1,7 +1,7 @@
 #include "ioapic.hpp"
 
 #include "../log/logging.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 
 extern "C" {
 #include <uacpi/tables.h>

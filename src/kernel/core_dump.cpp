@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/isr.hpp"
+#include "platform/interrupts.hpp"
 #include "drivers/log/logging.hpp"
 #include "fs/vfs.hpp"
 #include "kernel/capabilities.hpp"
@@ -21,7 +21,6 @@ constexpr size_t kMaxAreas = 256;
 constexpr size_t kPageSize = 4096;
 constexpr uint64_t kMaxDumpBytes = 64ull * 1024 * 1024;
 constexpr uint16_t kElfTypeCore = 4;
-constexpr uint16_t kElfMachineX86_64 = 62;
 constexpr uint32_t kProgramTypeLoad = 1;
 constexpr uint32_t kProgramTypeNote = 4;
 constexpr uint32_t kProgramFlagExecute = 1;
@@ -85,7 +84,7 @@ struct ElfPrStatus {
     TimeValue system_time;
     TimeValue child_user_time;
     TimeValue child_system_time;
-    uint64_t registers[27];
+    interrupt_context::CoreRegisters registers;
     int32_t fp_valid;
     int32_t tail_padding;
 };
@@ -116,7 +115,6 @@ struct NeutrinoException {
 
 static_assert(sizeof(ElfHeader) == 64);
 static_assert(sizeof(ProgramHeader) == 56);
-static_assert(sizeof(ElfPrStatus) == 336);
 static_assert(sizeof(ElfPrPsInfo) == 136);
 
 struct Job {
@@ -146,19 +144,6 @@ uint8_t g_page[kPageSize]{};
 
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
-}
-
-int signal_for_vector(uint64_t vector) {
-    switch (vector) {
-        case 0:
-        case 16:
-        case 19: return 8;   // SIGFPE
-        case 1:
-        case 3: return 5;    // SIGTRAP
-        case 6: return 4;    // SIGILL
-        case 17: return 7;   // SIGBUS
-        default: return 11;  // SIGSEGV
-    }
 }
 
 bool append_decimal(char* output,
@@ -262,30 +247,6 @@ bool dumpable(const vm::AreaInfo& area) {
            area.kind != vm::MappingKind::Device;
 }
 
-void fill_registers(const InterruptFrame& frame, uint64_t (&out)[27]) {
-    out[0] = frame.r15;
-    out[1] = frame.r14;
-    out[2] = frame.r13;
-    out[3] = frame.r12;
-    out[4] = frame.rbp;
-    out[5] = frame.rbx;
-    out[6] = frame.r11;
-    out[7] = frame.r10;
-    out[8] = frame.r9;
-    out[9] = frame.r8;
-    out[10] = frame.rax;
-    out[11] = frame.rcx;
-    out[12] = frame.rdx;
-    out[13] = frame.rsi;
-    out[14] = frame.rdi;
-    out[15] = UINT64_MAX;
-    out[16] = frame.rip;
-    out[17] = frame.cs;
-    out[18] = frame.rflags;
-    out[19] = frame.rsp;
-    out[20] = frame.ss;
-}
-
 size_t append_note(uint8_t* buffer,
                    size_t capacity,
                    size_t offset,
@@ -352,14 +313,16 @@ bool protect_file(const Job& job, const char* path) {
 }
 
 bool write_dump(Job& job, const char* path) {
-    size_t area_count = vm::snapshot_areas(job.task->cr3,
+    const InterruptDiagnostic diagnostic =
+        interrupt_context::diagnostic(job.frame);
+    size_t area_count = vm::snapshot_areas(job.task->address_space,
                                            g_areas,
                                            kMaxAreas);
     sort_areas(g_areas, area_count);
     // Preserve the most useful mappings when the dump is capped: the
     // faulting stack first, followed by the instruction mapping.
-    prioritize_area(g_areas, area_count, job.frame.rsp, 0);
-    prioritize_area(g_areas, area_count, job.frame.rip, 1);
+    prioritize_area(g_areas, area_count, diagnostic.stack_pointer, 0);
+    prioritize_area(g_areas, area_count, diagnostic.instruction_pointer, 1);
 
     memset(g_programs, 0, sizeof(g_programs));
     size_t program_count = 1;
@@ -398,14 +361,14 @@ bool write_dump(Job& job, const char* path) {
 
     memset(g_notes, 0, sizeof(g_notes));
     ElfPrStatus status{};
-    const int signal = signal_for_vector(job.frame.exception);
+    const int signal = interrupt_context::core_signal(job.frame);
     status.signal_number = signal;
     status.current_signal = static_cast<int16_t>(signal);
     status.pid = static_cast<int32_t>(job.tid);
     status.parent_pid = static_cast<int32_t>(job.parent_pid);
     status.process_group = static_cast<int32_t>(job.process_group);
     status.session = static_cast<int32_t>(job.session);
-    fill_registers(job.frame, status.registers);
+    status.registers = interrupt_context::core_registers(job.frame);
     size_t notes_size = append_note(g_notes,
                                     sizeof(g_notes),
                                     0,
@@ -430,10 +393,10 @@ bool write_dump(Job& job, const char* path) {
                              &info,
                              sizeof(info));
     const NeutrinoException exception{
-        .vector = job.frame.exception,
-        .error_code = job.frame.error_code,
+        .vector = diagnostic.vector,
+        .error_code = diagnostic.error,
         .fault_address = job.fault_address,
-        .instruction_pointer = job.frame.rip,
+        .instruction_pointer = diagnostic.instruction_pointer,
     };
     notes_size = append_note(g_notes,
                              sizeof(g_notes),
@@ -475,7 +438,7 @@ bool write_dump(Job& job, const char* path) {
     header.ident[5] = 1;
     header.ident[6] = 1;
     header.type = kElfTypeCore;
-    header.machine = kElfMachineX86_64;
+    header.machine = interrupt_context::kElfMachine;
     header.version = 1;
     header.program_header_offset = sizeof(ElfHeader);
     header.header_size = sizeof(ElfHeader);
@@ -501,7 +464,7 @@ bool write_dump(Job& job, const char* path) {
                 chunk = static_cast<size_t>(g_programs[i].file_size - copied);
             }
             memset(g_page, 0, sizeof(g_page));
-            (void)vm::copy_from_user_present(job.task->cr3,
+            (void)vm::copy_from_user_present(job.task->address_space,
                                              g_page,
                                              g_programs[i].virtual_address + copied,
                                              chunk);
@@ -552,11 +515,14 @@ void service_job(void* context) {
     }
     const bool ok = have_path && write_dump(job, path);
     if (ok) {
+        const InterruptDiagnostic diagnostic =
+            interrupt_context::diagnostic(job.frame);
         log_message(LogLevel::Info,
                     "Core dump: wrote %s for exception #%u at %016llx (fault=%016llx)",
                     path,
-                    static_cast<unsigned int>(job.frame.exception),
-                    static_cast<unsigned long long>(job.frame.rip),
+                    static_cast<unsigned int>(diagnostic.vector),
+                    static_cast<unsigned long long>(
+                        diagnostic.instruction_pointer),
                     static_cast<unsigned long long>(job.fault_address));
     } else {
         log_message(LogLevel::Warn,

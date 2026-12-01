@@ -77,7 +77,7 @@ bool busy() {
 }
 
 void wait() {
-    while (busy()) asm volatile("pause");
+    while (busy()) platform::cpu::relax();
 }
 
 }  // namespace work

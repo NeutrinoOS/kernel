@@ -27,7 +27,7 @@ extern "C" [[noreturn]] void smp_ap_run(struct LIMINE_MP(info)* info,
     // Limine may enter an AP with interrupts enabled and without an IDT that
     // remains valid in the kernel page tables. smp_ap_entry disables them
     // before changing either the stack or CR3.
-    uint64_t cr3 = paging_cr3();
+    uint64_t cr3 = paging_kernel_address_space();
     if (cr3 != 0) {
         asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     }

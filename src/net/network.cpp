@@ -68,7 +68,7 @@ public:
     explicit DeviceGuard(LinkDevice& device)
         : device_(device), flags_(sync::disable_interrupts()) {
         while (__atomic_test_and_set(&device_.rx_lock, __ATOMIC_ACQUIRE)) {
-            asm volatile("pause");
+            platform::cpu::relax();
         }
     }
     ~DeviceGuard() {

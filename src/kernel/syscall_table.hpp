@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#include "arch/x86_64/syscall.hpp"
+#include <arch_contract/syscalls.hpp>
 
 namespace syscall {
 

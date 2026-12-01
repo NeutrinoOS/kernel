@@ -1,7 +1,7 @@
 #include "descriptor.hpp"
 
 #include "process.hpp"
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "error.hpp"
 #include "scheduler.hpp"
 #include "string_util.hpp"
@@ -51,12 +51,12 @@ process::Task& kernel_process() {
         g_kernel_resources.limits.max_descriptors = kMaxDescriptors;
         init_table(g_kernel_resources.descriptors);
         g_kernel_process.resources = &g_kernel_resources;
-        g_kernel_process.cr3 = paging_kernel_cr3();
+        g_kernel_process.address_space = paging_kernel_address_space();
         g_kernel_process.fs_base = 0;
         g_kernel_process_initialized = true;
     }
-    if (g_kernel_process.cr3 == 0) {
-        g_kernel_process.cr3 = paging_kernel_cr3();
+    if (g_kernel_process.address_space == 0) {
+        g_kernel_process.address_space = paging_kernel_address_space();
     }
     return g_kernel_process;
 }
@@ -491,7 +491,7 @@ int64_t read(process::Task& proc,
         return -1;
     }
     if (!is_kernel_process(proc) &&
-        !vm::validate_user_buffer(proc.cr3,
+        !vm::validate_user_buffer(proc.address_space,
                                   user_address,
                                   static_cast<size_t>(length),
                                   true)) {
@@ -518,7 +518,7 @@ int64_t write(process::Task& proc,
         return -1;
     }
     if (!is_kernel_process(proc) &&
-        !vm::validate_user_buffer(proc.cr3,
+        !vm::validate_user_buffer(proc.address_space,
                                   user_address,
                                   static_cast<size_t>(length),
                                   false)) {
@@ -621,7 +621,7 @@ int get_property(process::Task& proc,
                  uint64_t size) {
     size_t out_size = static_cast<size_t>(size);
     if (!is_kernel_process(proc) &&
-        !vm::validate_user_buffer(proc.cr3, out_ptr, out_size, true)) {
+        !vm::validate_user_buffer(proc.address_space, out_ptr, out_size, true)) {
         return -1;
     }
     return get_property_trusted(table,
@@ -642,7 +642,7 @@ int set_property(process::Task& proc,
         return -1;
     }
     if (!is_kernel_process(proc) &&
-        !vm::validate_user_buffer(proc.cr3,
+        !vm::validate_user_buffer(proc.address_space,
                                   in_ptr,
                                   static_cast<size_t>(size),
                                   false)) {
@@ -678,7 +678,7 @@ int wait(process::Task& proc,
     }
 
     descriptor_defs::DescriptorWait items[kMaxWaitDescriptors];
-    if (!vm::copy_from_user(proc.cr3,
+    if (!vm::copy_from_user(proc.address_space,
                             items,
                             user_address,
                             count * sizeof(items[0]))) {
@@ -690,7 +690,7 @@ int wait(process::Task& proc,
         return -1;
     }
     if (ready > 0) {
-        if (!vm::copy_to_user(proc.cr3,
+        if (!vm::copy_to_user(proc.address_space,
                               user_address,
                               items,
                               count * sizeof(items[0]))) {
@@ -722,7 +722,7 @@ int wait(process::Task& proc,
         }
         int result = ready;
         if (ready > 0 &&
-            !vm::copy_to_user(proc.cr3,
+            !vm::copy_to_user(proc.address_space,
                               user_address,
                               proc.wait_descriptors,
                               count * sizeof(proc.wait_descriptors[0]))) {
@@ -763,7 +763,7 @@ void service_waiters() {
         }
 
         int result = ready;
-        if (!vm::copy_to_user(proc->cr3,
+        if (!vm::copy_to_user(proc->address_space,
                               proc->wait_descriptors_user,
                               proc->wait_descriptors,
                               count * sizeof(proc->wait_descriptors[0]))) {

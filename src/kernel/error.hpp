@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#include "arch/x86_64/isr.hpp"
+#include "platform/interrupts.hpp"
 
 namespace error_screen {
 [[noreturn]] void display(const char* primary,

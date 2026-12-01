@@ -1,6 +1,7 @@
 #include "kernel/memory/physical_allocator.hpp"
+#include "platform/cpu.hpp"
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
 #include "drivers/limine/limine_requests.hpp"
 #include "drivers/log/logging.hpp"
 #include "kernel/error.hpp"
@@ -50,7 +51,7 @@ constexpr uint64_t align_down(uint64_t value, uint64_t alignment) {
 
 void lock_alloc() {
     while (__atomic_test_and_set(&g_alloc_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 

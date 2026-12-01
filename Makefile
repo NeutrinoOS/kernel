@@ -1,14 +1,21 @@
 # === Build configuration ===
 SHELL      := /bin/bash
-ARCH       := x86_64
-CROSS      := x86_64-elf-
-CC         := $(CROSS)g++
-C_CC       := $(CROSS)gcc
-LD         := $(CROSS)ld
-AS         := nasm -f elf64
-OBJCOPY    := $(CROSS)objcopy
-STRIP      := $(CROSS)strip
-READELF    := $(CROSS)readelf
+.DEFAULT_GOAL := all
+ARCH ?= x86_64
+ARCH_CONFIG := src/arch/$(ARCH)/arch.mk
+ifeq ($(wildcard $(ARCH_CONFIG)),)
+$(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
+endif
+include $(ARCH_CONFIG)
+CROSS      ?= $(ARCH_CROSS)
+CXX        := $(if $(ARCH_CXX),$(ARCH_CXX),$(CROSS)g++)
+C_CC       := $(if $(ARCH_CC),$(ARCH_CC),$(CROSS)gcc)
+LD         := $(if $(ARCH_LD),$(ARCH_LD),$(CROSS)ld)
+AS         := $(ARCH_AS)
+OBJCOPY    := $(if $(ARCH_OBJCOPY),$(ARCH_OBJCOPY),$(CROSS)objcopy)
+STRIP      := $(if $(ARCH_STRIP),$(ARCH_STRIP),$(CROSS)strip)
+READELF    := $(if $(ARCH_READELF),$(ARCH_READELF),$(CROSS)readelf)
+GDB        := $(if $(ARCH_GDB),$(ARCH_GDB),$(CROSS)gdb)
 KERNEL_VERSION ?= 0.0.0-dev
 KERNEL_CMDLINE ?=
 NEUTRINO_RELEASE ?= 0
@@ -23,8 +30,8 @@ else
 DEBUG_CFLAGS := -g
 endif
 
-OUT_DIR    := out
-BUILD_DIR  := build
+OUT_DIR    := $(if $(filter x86_64,$(ARCH)),out,out-$(ARCH))
+BUILD_DIR  := $(if $(filter x86_64,$(ARCH)),build,build-$(ARCH))
 SRC_DIR    := src
 
 TARGET_ELF := $(OUT_DIR)/kernel.elf
@@ -32,13 +39,13 @@ TARGET_ISO := $(OUT_DIR)/neutrino.iso
 TARGET_DISK_IMG ?= hdd.img
 TARGET_DISK_SIZE ?= 4G
 
-CFLAGS     := -std=c++20 $(DEBUG_CFLAGS) -ffreestanding -O2 -Wall -Wextra -m64 -mno-red-zone -mno-sse -mno-mmx -mno-avx -mno-avx512f -mno-sse2 -fno-exceptions -fno-rtti -mcmodel=kernel $(EXTRA_CFLAGS) -Ishared/include -I$(SRC_DIR) -I$(SRC_DIR)/arch/$(ARCH) -I$(SRC_DIR)/third_party/uacpi/include
-UACPI_CFLAGS := -std=c11 $(DEBUG_CFLAGS) -ffreestanding -O2 -Wall -Wextra -m64 -mno-red-zone -mno-sse -mno-mmx -mno-avx -mno-avx512f -mno-sse2 -mcmodel=kernel $(EXTRA_CFLAGS) -Ishared/include -I$(SRC_DIR) -I$(SRC_DIR)/arch/$(ARCH) -I$(SRC_DIR)/third_party/uacpi/include
-LDFLAGS    := -T $(SRC_DIR)/linker.ld -nostdlib
+CFLAGS     := -std=c++20 $(DEBUG_CFLAGS) -ffreestanding -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(ARCH_CXXFLAGS) $(EXTRA_CFLAGS) -Ishared/include -I$(SRC_DIR) -I$(SRC_DIR)/arch/$(ARCH) -I$(SRC_DIR)/third_party/uacpi/include
+UACPI_CFLAGS := -std=c11 $(DEBUG_CFLAGS) -ffreestanding -O2 -Wall -Wextra $(ARCH_CFLAGS) $(EXTRA_CFLAGS) -Ishared/include -I$(SRC_DIR) -I$(SRC_DIR)/arch/$(ARCH) -I$(SRC_DIR)/third_party/uacpi/include
+LDFLAGS    := -T $(ARCH_LINKER_SCRIPT) -nostdlib $(ARCH_LDFLAGS)
 
 # === QEMU configuration ===
-QEMU ?= qemu-system-x86_64
-QEMU_BIOS ?= /usr/share/edk2/x64/OVMF.4m.fd
+QEMU ?= $(ARCH_QEMU)
+QEMU_BIOS ?= $(ARCH_QEMU_BIOS)
 QEMU_NET_MAC ?= 52:54:00:12:34:56
 QEMU_NET_BACKEND ?= user
 QEMU_NET_DEVICE ?= e1000e
@@ -102,14 +109,7 @@ ifeq ($(QEMU_HDA),1)
 QEMU_AUDIO_ARGS := -audiodev $(QEMU_AUDIO_DRIVER),id=audio0,$(QEMU_AUDIO_OPTIONS) \
 		-device ich9-intel-hda -device hda-output,audiodev=audio0
 endif
-QEMU_BASE_ARGS := -m 4G -serial stdio \
-		-smp 2 -bios $(QEMU_BIOS) \
-		$(QEMU_STORAGE_ARGS) \
-		-enable-kvm -display sdl \
-		-machine pc -cpu max \
-		$(QEMU_USB_ARGS) \
-		$(QEMU_AUDIO_ARGS) \
-		$(QEMU_NET_ARGS)
+QEMU_BASE_ARGS := $(ARCH_QEMU_BASE_ARGS)
 QEMU_COMMON_ARGS := $(QEMU_BASE_ARGS) -cdrom $(TARGET_ISO)
 QEMU_INSTALLED_ARGS := $(QEMU_BASE_ARGS)
 QEMU_DEBUG_ARGS := -d int \
@@ -125,7 +125,11 @@ LIVE_ROOTFS_SIZE ?= 128M
 LIVE_ROOTFS_HEADROOM ?= 32M
 NEUTRINO_PACKAGES_ROOT ?= ../neutrino-packages
 LOCAL_LIVE_PACKAGES := $(if $(wildcard $(NEUTRINO_PACKAGES_ROOT)/local-files/package/manifest.toml),local-files,)
+ifeq ($(ARCH),aarch64)
+DEFAULT_LIVE_PACKAGES := base-system coreutils system-tools text-tools
+else
 DEFAULT_LIVE_PACKAGES := neutrino-installer neutrino-live neutrino-drivers $(LOCAL_LIVE_PACKAGES)
+endif
 LIVE_PACKAGES ?= $(DEFAULT_LIVE_PACKAGES)
 LIVE_PACKAGE_NAMES = $(shell $(NEUTRINO_PACKAGES_ROOT)/resolve-package-deps.sh $(LIVE_PACKAGES))
 LIVE_PACKAGE_ZIPS = $(foreach package,$(LIVE_PACKAGE_NAMES),$(NEUTRINO_PACKAGES_ROOT)/$(package)/$(PACKAGE_OUT_DIR)/$(package).zip)
@@ -157,26 +161,118 @@ PACKAGE_OUT_DIR := out
 endif
 
 # === Source discovery ===
-KERNEL_MODULE_NAMES := e1000e.ko virtio-net.ko intel-hda.ko intel-uhd-gemini-lake.ko
+KERNEL_MODULE_NAMES = $(addsuffix .ko,$(filter e1000e virtio-net intel-hda intel-uhd-gemini-lake,$(LIVE_PACKAGE_NAMES)))
 KERNEL_MODULE_LOADS := $(OUT_DIR)/modules/loads.txt
-SRC_CPP_ALL := $(shell find $(SRC_DIR) -type f -name '*.cpp')
+BUILTIN_DRIVER_CPP ?=
+BUILTIN_DRIVER_OBJ := $(addprefix $(BUILD_DIR)/drivers/external/,$(notdir $(BUILTIN_DRIVER_CPP:.cpp=.o)))
+BUILTIN_DRIVER_TAG := $(shell printf '%s' '$(BUILTIN_DRIVER_CPP)' | sha256sum | cut -c1-16)
+BUILTIN_DRIVER_MARKER := $(BUILD_DIR)/.builtin-drivers-$(BUILTIN_DRIVER_TAG)
+OTHER_BUILTIN_DRIVER_MARKERS := $(filter-out $(BUILTIN_DRIVER_MARKER),$(wildcard $(BUILD_DIR)/.builtin-drivers-*))
+ifneq ($(words $(BUILTIN_DRIVER_OBJ)),$(words $(sort $(BUILTIN_DRIVER_OBJ))))
+$(error Built-in driver source basenames must be unique)
+endif
+
+SRC_CPP_COMMON_ALL := $(shell find $(SRC_DIR) -path $(SRC_DIR)/arch -prune -o -type f -name '*.cpp' -print)
+SRC_CPP_COMMON := $(filter-out $(ARCH_EXCLUDED_COMMON_CPP),$(SRC_CPP_COMMON_ALL))
+SRC_CPP_ARCH_ALL := $(shell find $(SRC_DIR)/arch/$(ARCH) -type f -name '*.cpp')
+SRC_CPP_ARCH := $(filter-out $(ARCH_EXCLUDED_ARCH_CPP),$(SRC_CPP_ARCH_ALL))
+SRC_CPP_ALL := $(SRC_CPP_COMMON) $(SRC_CPP_ARCH)
 KERNEL_VERSION_CPP := $(SRC_DIR)/kernel/version.cpp
 KERNEL_VERSION_OBJ := $(BUILD_DIR)/kernel/version-$(KERNEL_VERSION).o
 KERNEL_VERSION_MARKER := $(BUILD_DIR)/kernel/.version-$(KERNEL_VERSION)
 OTHER_KERNEL_VERSION_MARKERS := $(filter-out $(KERNEL_VERSION_MARKER),$(wildcard $(BUILD_DIR)/kernel/.version-*))
 SRC_CPP := $(filter-out $(KERNEL_VERSION_CPP),$(SRC_CPP_ALL))
 UACPI_C := $(shell find $(SRC_DIR)/third_party/uacpi/source -maxdepth 1 -type f -name '*.c')
-SRC_ASM := $(shell find $(SRC_DIR) -type f -name '*.S')
+SRC_ASM_COMMON_ALL := $(shell find $(SRC_DIR) -path $(SRC_DIR)/arch -prune -o -type f -name '*.S' -print)
+SRC_ASM_COMMON := $(filter-out $(ARCH_EXCLUDED_COMMON_ASM),$(SRC_ASM_COMMON_ALL))
+SRC_ASM_ARCH_ALL := $(shell find $(SRC_DIR)/arch/$(ARCH) -type f -name '*.S')
+SRC_ASM_ARCH := $(filter-out $(ARCH_EXCLUDED_ARCH_ASM),$(SRC_ASM_ARCH_ALL))
+SRC_ASM := $(SRC_ASM_COMMON) $(SRC_ASM_ARCH)
 OBJ     := $(SRC_CPP:$(SRC_DIR)/%.cpp=$(BUILD_DIR)/%.o) \
            $(UACPI_C:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o) \
            $(SRC_ASM:$(SRC_DIR)/%.S=$(BUILD_DIR)/%.o) \
-           $(KERNEL_VERSION_OBJ)
+           $(KERNEL_VERSION_OBJ) $(BUILTIN_DRIVER_OBJ)
 KERNEL_SIMD_CPP ?=
 KERNEL_SIMD_OBJ := $(KERNEL_SIMD_CPP:$(SRC_DIR)/%.cpp=$(BUILD_DIR)/%.o)
-KERNEL_SIMD_CFLAGS := $(filter-out -mno-mmx -mno-sse -mno-sse2,$(CFLAGS)) -mmmx -msse -msse2
+KERNEL_SIMD_CFLAGS := $(filter-out $(ARCH_NO_SIMD_CFLAGS),$(CFLAGS)) $(ARCH_SIMD_CFLAGS)
+ARCH_LAYER_CPP ?=
+ARCH_LAYER_ASM ?=
+ARCH_LAYER_OBJ := $(ARCH_LAYER_CPP:$(SRC_DIR)/%.cpp=$(BUILD_DIR)/%.o) \
+                  $(ARCH_LAYER_ASM:$(SRC_DIR)/%.S=$(BUILD_DIR)/%.o)
+ARCH_BOOTSTRAP_CPP ?=
+ARCH_BOOTSTRAP_ASM ?=
+ARCH_BOOTSTRAP_LINKER_SCRIPT ?=
+ARCH_BOOTSTRAP_QEMU_ARGS ?=
+ARCH_BOOTSTRAP_SUCCESS ?=
+ARCH_BOOTSTRAP_PREVIEW_QEMU_ARGS ?=
+ARCH_BOOTSTRAP_TIMEOUT ?= 15s
+ARCH_BOOTSTRAP_OBJ := $(ARCH_BOOTSTRAP_CPP:$(SRC_DIR)/%.cpp=$(BUILD_DIR)/bootstrap/%.o) \
+                      $(ARCH_BOOTSTRAP_ASM:$(SRC_DIR)/%.S=$(BUILD_DIR)/bootstrap/%.o)
+ARCH_BOOTSTRAP_ELF := $(OUT_DIR)/$(ARCH)-bootstrap.elf
 
 # === Default target ===
-all: $(TARGET_ELF)
+.PHONY: check-architecture-boundary check-port-complete architecture-layer architecture-bootstrap run-architecture-bootstrap run-architecture-bootstrap-preview check-architecture-bootstrap
+check-architecture-boundary:
+	@scripts/check-architecture-boundary.sh $(ARCH) $(sort $(dir $(BUILTIN_DRIVER_CPP)))
+
+ifeq ($(ARCH_PORT_COMPLETE),0)
+check-port-complete:
+	@echo "Architecture $(ARCH) is bootstrap-only; build 'architecture-layer' while completing its platform contracts." >&2
+	@exit 1
+else
+check-port-complete:
+	@:
+endif
+
+architecture-layer: check-architecture-boundary $(ARCH_LAYER_OBJ)
+	@echo "Architecture layer for $(ARCH) compiled successfully"
+
+architecture-bootstrap: check-architecture-boundary $(ARCH_BOOTSTRAP_ELF)
+	@echo "Architecture bootstrap for $(ARCH) linked successfully"
+
+run-architecture-bootstrap: architecture-bootstrap
+	$(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) \
+		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0
+
+run-architecture-bootstrap-preview: architecture-bootstrap
+	@if [[ -z "$(strip $(ARCH_BOOTSTRAP_PREVIEW_QEMU_ARGS))" ]]; then \
+		echo "Architecture $(ARCH) does not define a graphical bootstrap preview" >&2; \
+		exit 1; \
+	fi
+	$(QEMU) $(ARCH_BOOTSTRAP_PREVIEW_QEMU_ARGS) \
+		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0
+
+check-architecture-bootstrap: architecture-bootstrap
+	@if [[ -z "$(strip $(ARCH_BOOTSTRAP_SUCCESS))" ]]; then \
+		echo "Architecture $(ARCH) does not define a bootstrap success marker" >&2; \
+		exit 1; \
+	fi
+	@log_file=$$(mktemp); \
+	trap 'rm -f "$$log_file"' EXIT; \
+	status=0; \
+	timeout $(ARCH_BOOTSTRAP_TIMEOUT) $(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) \
+		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0 \
+		>"$$log_file" 2>&1 || status=$$?; \
+	cat "$$log_file"; \
+	if [[ $$status -ne 0 ]]; then \
+		echo "Architecture bootstrap emulator failed with status $$status" >&2; \
+		exit $$status; \
+	fi; \
+	if ! grep -Fq -- "$(ARCH_BOOTSTRAP_SUCCESS)" "$$log_file"; then \
+		echo "Architecture bootstrap did not print its success marker." >&2; \
+		echo "Emulator: $(QEMU) ($$(command -v $(QEMU) 2>/dev/null || echo unresolved))" >&2; \
+		echo "Exit status: $$status; captured bytes: $$(wc -c < "$$log_file")" >&2; \
+		echo "Image: $(abspath $(ARCH_BOOTSTRAP_ELF))" >&2; \
+		echo "Retry directly with: make ARCH=$(ARCH) run-architecture-bootstrap" >&2; \
+		exit 1; \
+	fi
+
+# Incomplete ports may compile their declared architecture layer, but no
+# common-kernel object may race ahead of the completion gate under parallel
+# make.
+$(filter-out $(ARCH_LAYER_OBJ),$(OBJ)): | check-port-complete
+
+all: check-architecture-boundary $(TARGET_ELF)
 
 # === Object build rules ===
 $(KERNEL_SIMD_OBJ): CFLAGS := $(KERNEL_SIMD_CFLAGS)
@@ -184,12 +280,12 @@ $(KERNEL_SIMD_OBJ): CFLAGS := $(KERNEL_SIMD_CFLAGS)
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(dir $@)
 	@echo "[C++] $<"
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CXX) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(KERNEL_VERSION_OBJ): $(KERNEL_VERSION_CPP) $(SRC_DIR)/kernel/version.hpp
 	@mkdir -p $(dir $@)
 	@echo "[C++] $< ($(KERNEL_VERSION))"
-	$(CC) $(CFLAGS) -DNEUTRINO_KERNEL_VERSION='"$(KERNEL_VERSION)"' -c $< -o $@
+	$(CXX) $(CFLAGS) -DNEUTRINO_KERNEL_VERSION='"$(KERNEL_VERSION)"' -c $< -o $@
 
 $(KERNEL_VERSION_MARKER):
 	@mkdir -p $(dir $@)
@@ -199,23 +295,44 @@ $(KERNEL_VERSION_MARKER):
 $(BUILD_DIR)/third_party/uacpi/source/%.o: $(SRC_DIR)/third_party/uacpi/source/%.c
 	@mkdir -p $(dir $@)
 	@echo "[CC]   $<"
-	$(C_CC) $(UACPI_CFLAGS) -c $< -o $@
+	$(C_CC) $(UACPI_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.S
 	@mkdir -p $(dir $@)
 	@echo "[ASM]  $<"
-	$(AS) $< -o $@
+	$(AS) $(ARCH_ASFLAGS) $< -o $@
 
-$(KERNEL_MODULE_LOADS): Makefile
+$(BUILD_DIR)/bootstrap/%.o: $(SRC_DIR)/%.cpp
+	@mkdir -p $(dir $@)
+	@echo "[BOOT C++] $<"
+	$(CXX) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/bootstrap/%.o: $(SRC_DIR)/%.S
+	@mkdir -p $(dir $@)
+	@echo "[BOOT ASM] $<"
+	$(AS) $(ARCH_ASFLAGS) $< -o $@
+
+$(ARCH_BOOTSTRAP_ELF): $(ARCH_BOOTSTRAP_OBJ) $(ARCH_BOOTSTRAP_LINKER_SCRIPT)
+	@if [[ -z "$(strip $(ARCH_BOOTSTRAP_LINKER_SCRIPT))" ]]; then \
+		echo "Architecture $(ARCH) does not define a bootstrap image" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p $(OUT_DIR)
+	@echo "[BOOT LD] $@"
+	$(LD) -T $(ARCH_BOOTSTRAP_LINKER_SCRIPT) -nostdlib $(ARCH_LDFLAGS) \
+		-o $@ $(ARCH_BOOTSTRAP_OBJ)
+
+$(KERNEL_MODULE_LOADS): Makefile check-live-packages
 	@mkdir -p $(dir $@)
 	@echo "[MODS] $@"
-	@rm -f $@
+	@: > $@
 	@for module in $(KERNEL_MODULE_NAMES); do \
 		printf '%s\n' "$$module" >> $@; \
 	done
 
 # === Link kernel ELF ===
-$(TARGET_ELF): $(KERNEL_VERSION_MARKER) $(OBJ)
+$(TARGET_ELF): | check-architecture-boundary check-port-complete
+$(TARGET_ELF): $(KERNEL_VERSION_MARKER) $(BUILTIN_DRIVER_MARKER) $(OBJ) $(ARCH_LINKER_SCRIPT)
 	@mkdir -p $(OUT_DIR)
 	@echo "[LD]   $@"
 	$(LD) $(LDFLAGS) -o $@ $(OBJ)
@@ -311,8 +428,6 @@ $(TARGET_ISO_RAMFS): $(TARGET_ELF) $(LIMINE_DIR) $(LIVE_ROOTFS_IMG) force-live-e
 run: $(TARGET_ISO) target-disk
 	$(QEMU) $(QEMU_COMMON_ARGS) $(QEMU_LIVE_BOOT_ARGS)
 
-run-live: run
-
 .PHONY: run-release
 run-release:
 	$(MAKE) $(RELEASE_MAKE_ARGS) run
@@ -365,7 +480,7 @@ force-live-esp: $(LIVE_ESP_IMG)
 
 .PHONY: userspace-sdk check-live-packages live-package-archives print-live-packages
 userspace-sdk:
-	$(MAKE) -C userspace NEUTRINO_RELEASE=$(NEUTRINO_RELEASE) newlib-sdk
+	$(MAKE) -C userspace ARCH=$(ARCH) NEUTRINO_RELEASE=$(NEUTRINO_RELEASE) newlib-sdk
 
 check-live-packages:
 	@$(NEUTRINO_PACKAGES_ROOT)/resolve-package-deps.sh $(LIVE_PACKAGES) >/dev/null
@@ -437,3 +552,21 @@ $(TARGET_DISK_IMG):
 	truncate -s $(TARGET_DISK_SIZE) $(TARGET_DISK_IMG)
 
 .PHONY: all clean iso iso-release iso-ramfs run run-live run-release run-installed debug debug-installed debug-nostop debug-installed-nostop userspace-rootfs live-rootfs live-esp
+
+# Header changes in shared contracts must rebuild every affected layer.
+-include $(OBJ:.o=.d) $(ARCH_LAYER_OBJ:.o=.d) $(ARCH_BOOTSTRAP_OBJ:.o=.d)
+
+# Device drivers may be linked into a development kernel without changing
+# their source or advertising loadable-module support for an incomplete port.
+define builtin_driver_rule
+$(BUILD_DIR)/drivers/external/$(notdir $(1:.cpp=.o)): $(1) $(BUILTIN_DRIVER_MARKER)
+	@mkdir -p $$(dir $$@)
+	$$(CXX) $$(CFLAGS) -MMD -MP -c $$< -o $$@
+endef
+$(foreach source,$(BUILTIN_DRIVER_CPP),$(eval $(call builtin_driver_rule,$(source))))
+
+# Changing the selected built-in source list must relink, including removal.
+$(BUILTIN_DRIVER_MARKER):
+	@mkdir -p $(dir $@)
+	@rm -f $(OTHER_BUILTIN_DRIVER_MARKERS)
+	@touch $@

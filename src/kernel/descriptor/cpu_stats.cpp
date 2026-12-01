@@ -1,6 +1,6 @@
 #include "../descriptor.hpp"
 
-#include "../../arch/x86_64/percpu.hpp"
+#include "platform/percpu.hpp"
 
 namespace descriptor {
 

@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/x86_64/memory/paging.hpp"
+#include "platform/memory.hpp"
+#include "platform/cpu.hpp"
 #include "drivers/driver_registry.hpp"
 #include "drivers/log/logging.hpp"
 #include "drivers/pci/pci.hpp"
@@ -180,7 +181,7 @@ usb::TransferStatus enumerate_hub_port(void* context,
                                        usb::Speed speed);
 
 void cpu_relax() {
-    asm volatile("pause");
+    platform::cpu::relax();
 }
 
 void lock_controller_io(Controller& controller) {
@@ -248,7 +249,7 @@ uint8_t completion_code(const Trb& trb) {
 }
 
 void fence() {
-    asm volatile("mfence" ::: "memory");
+    platform::cpu::memory_barrier();
 }
 
 uint64_t pci_bar_base(const pci::PciDevice& device, uint8_t bar_index) {

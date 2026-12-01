@@ -1,0 +1,22 @@
+# Files that collectively implement the platform contract for this port.
+# Paths are relative to src/arch/x86_64.
+entry.cpp
+platform/cpu.cpp
+platform/entropy.cpp
+platform/io.cpp
+platform/interrupt_controller.cpp
+platform/memory_ops.cpp
+platform/timer.cpp
+platform/userspace.cpp
+memory/paging.cpp
+cpu_features.cpp
+arch_contract/interrupts.hpp
+arch_contract/features.hpp
+arch_contract/hardware.hpp
+arch_contract/syscalls.hpp
+arch_contract/percpu.hpp
+arch_contract/registers.hpp
+arch_contract/multiprocessing.hpp
+arch_contract/segments.hpp
+arch_contract/cache.hpp
+arch_contract/elf.hpp

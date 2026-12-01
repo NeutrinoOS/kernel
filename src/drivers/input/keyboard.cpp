@@ -1,13 +1,14 @@
 #include "keyboard.hpp"
 #include "mouse.hpp"
 
-#include "arch/x86_64/io.hpp"
+#include "platform/io.hpp"
 #include "../interrupts/ioapic.hpp"
 #include "../interrupts/pic.hpp"
 #include "../log/logging.hpp"
 #include "../../kernel/descriptor.hpp"
 #include "../../kernel/error.hpp"
 #include "../../kernel/sync.hpp"
+#include "platform/hardware.hpp"
 
 namespace keyboard {
 namespace {
@@ -47,7 +48,7 @@ bool g_extended_pending = false;
 
 bool wait_input_clear() {
     for (size_t i = 0; i < 100000; ++i) {
-        if ((inb(kStatusPort) & kStatusInputFull) == 0) {
+        if ((platform::io::read8(kStatusPort) & kStatusInputFull) == 0) {
             return true;
         }
     }
@@ -56,7 +57,7 @@ bool wait_input_clear() {
 
 bool wait_output_full() {
     for (size_t i = 0; i < 100000; ++i) {
-        if ((inb(kStatusPort) & kStatusOutputFull) != 0) {
+        if ((platform::io::read8(kStatusPort) & kStatusOutputFull) != 0) {
             return true;
         }
     }
@@ -67,21 +68,21 @@ void write_command(uint8_t cmd) {
     if (!wait_input_clear()) {
         return;
     }
-    outb(kStatusPort, cmd);
+    platform::io::write8(kStatusPort, cmd);
 }
 
 void write_data(uint8_t data) {
     if (!wait_input_clear()) {
         return;
     }
-    outb(kDataPort, data);
+    platform::io::write8(kDataPort, data);
 }
 
 uint8_t read_data() {
     if (!wait_output_full()) {
         return 0;
     }
-    return inb(kDataPort);
+    return platform::io::read8(kDataPort);
 }
 
 bool enqueue(uint32_t slot, const descriptor_defs::KeyboardEvent& event) {
@@ -237,25 +238,30 @@ void init() {
     g_extended_pending = false;
     g_initialized = true;
 
-    write_command(kCommandReadConfig);
-    uint8_t config = read_data();
-    config |= (1u << 0);   // enable IRQ1
-    config &= ~(1u << 4);  // enable keyboard clock
-    write_command(kCommandWriteConfig);
-    write_data(config);
+    if constexpr (platform::hardware::legacy_pc) {
+        write_command(kCommandReadConfig);
+        uint8_t config = read_data();
+        config |= (1u << 0);   // enable IRQ1
+        config &= ~(1u << 4);  // enable keyboard clock
+        write_command(kCommandWriteConfig);
+        write_data(config);
 
-    if (!ioapic::handles_irq(1)) {
-        pic::set_mask(1, false);
+        if (!ioapic::handles_irq(1)) {
+            pic::set_mask(1, false);
+        }
     }
 }
 
 void handle_irq() {
-    uint8_t status = inb(kStatusPort);
+    if constexpr (!platform::hardware::legacy_pc) {
+        return;
+    }
+    uint8_t status = platform::io::read8(kStatusPort);
     if ((status & kStatusOutputFull) == 0) {
         return;
     }
 
-    uint8_t scancode = inb(kDataPort);
+    uint8_t scancode = platform::io::read8(kDataPort);
 
     if (scancode == 0xE0 || scancode == 0xE1) {
         g_extended_pending = true;
@@ -270,9 +276,12 @@ void handle_irq() {
 }
 
 void poll_controller() {
+    if constexpr (!platform::hardware::legacy_pc) {
+        return;
+    }
     const uint64_t interrupt_state = sync::disable_interrupts();
     for (size_t i = 0; i < 16; ++i) {
-        uint8_t status = inb(kStatusPort);
+        uint8_t status = platform::io::read8(kStatusPort);
         if ((status & kStatusOutputFull) == 0) {
             break;
         }

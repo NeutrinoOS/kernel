@@ -1,4 +1,5 @@
 #include "../descriptor.hpp"
+#include "platform/cpu.hpp"
 
 #include "../../drivers/fs/block_device.hpp"
 #include "../../drivers/log/logging.hpp"
@@ -236,7 +237,7 @@ volatile int g_sync_io_lock = 0;
 
 void lock_sync_io() {
     while (__atomic_test_and_set(&g_sync_io_lock, __ATOMIC_ACQUIRE)) {
-        asm volatile("pause");
+        platform::cpu::relax();
     }
 }
 
@@ -266,7 +267,7 @@ bool copy_from_caller(const process::Task& proc,
         memcpy(dest, reinterpret_cast<const void*>(src), length);
         return true;
     }
-    return vm::copy_from_user(proc.cr3, dest, src, length);
+    return vm::copy_from_user(proc.address_space, dest, src, length);
 }
 
 bool copy_to_caller(const process::Task& proc,
@@ -283,7 +284,7 @@ bool copy_to_caller(const process::Task& proc,
         memcpy(reinterpret_cast<void*>(dest), src, length);
         return true;
     }
-    return vm::copy_to_user(proc.cr3, dest, src, length);
+    return vm::copy_to_user(proc.address_space, dest, src, length);
 }
 
 int64_t block_device_read(process::Task& proc,
@@ -597,7 +598,7 @@ bool open_block_device(process::Task& proc,
                               sizeof(name),
                               reinterpret_cast<const char*>(name_ptr));
         } else if (!vm::copy_user_string(
-                       proc.cr3,
+                       proc.address_space,
                        reinterpret_cast<const char*>(name_ptr),
                        name,
                        sizeof(name))) {
@@ -649,7 +650,7 @@ bool open_disk(process::Task& proc,
                               sizeof(disk_name),
                               reinterpret_cast<const char*>(name_ptr));
         } else if (!vm::copy_user_string(
-                       proc.cr3,
+                       proc.address_space,
                        reinterpret_cast<const char*>(name_ptr),
                        disk_name,
                        sizeof(disk_name))) {
