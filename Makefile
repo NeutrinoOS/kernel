@@ -425,8 +425,15 @@ $(TARGET_ISO_RAMFS): $(TARGET_ELF) $(LIMINE_DIR) $(LIVE_ROOTFS_IMG) force-live-e
 	
 	$(LIMINE_DIR)/limine bios-install $(TARGET_ISO_RAMFS)
 
+ifeq ($(ARCH),aarch64)
+run: run-live
+run-live:
+	python3 scripts/aarch64-live.py --run
+else
 run: $(TARGET_ISO) target-disk
 	$(QEMU) $(QEMU_COMMON_ARGS) $(QEMU_LIVE_BOOT_ARGS)
+run-live: run
+endif
 
 .PHONY: run-release
 run-release:
@@ -555,6 +562,24 @@ $(TARGET_DISK_IMG):
 
 # Header changes in shared contracts must rebuild every affected layer.
 -include $(OBJ:.o=.d) $(ARCH_LAYER_OBJ:.o=.d) $(ARCH_BOOTSTRAP_OBJ:.o=.d)
+
+.PHONY: arm64-live run-arm64-live check-arm64-userspace
+arm64-live:
+	python3 scripts/aarch64-live.py
+run-arm64-live:
+	python3 scripts/aarch64-live.py --run
+check-arm64-userspace:
+	python3 scripts/aarch64-live.py --check
+
+.PHONY: check-arm64-disk
+check-arm64-disk:
+	python3 scripts/aarch64-live.py --check --disk-root
+
+.PHONY: arm64-disk run-arm64-disk
+arm64-disk:
+	python3 scripts/aarch64-live.py --disk-root
+run-arm64-disk:
+	python3 scripts/aarch64-live.py --run --disk-root --refresh-kernel
 
 # Device drivers may be linked into a development kernel without changing
 # their source or advertising loadable-module support for an incomplete port.
