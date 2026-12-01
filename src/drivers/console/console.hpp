@@ -5,21 +5,7 @@
 #include "lib/font8x8_basic.hpp"
 #include "lib/text_encoding.hpp"
 #include "kernel/descriptor.hpp"
-
-struct Framebuffer {
-    uint8_t* base;
-    size_t width;
-    size_t height;
-    size_t pitch;
-    uint16_t bpp;
-    uint8_t memory_model;
-    uint8_t red_mask_size;
-    uint8_t red_mask_shift;
-    uint8_t green_mask_size;
-    uint8_t green_mask_shift;
-    uint8_t blue_mask_size;
-    uint8_t blue_mask_shift;
-};
+#include "drivers/console/framebuffer.hpp"
 
 class Console {
 public:
@@ -92,8 +78,6 @@ private:
     size_t cell_width_px() const;
     size_t cell_height_px() const;
     size_t line_spacing_px() const;
-    bool font_pixel(uint8_t glyph, size_t x, size_t y) const;
-
     void draw_char(char c, size_t x, size_t y);
     void clear_without_cursor();
     void toggle_cursor();

@@ -1,9 +1,10 @@
 #include "console.hpp"
+#include "drivers/console/framebuffer_renderer.hpp"
+#include "../../arch/x86_64/memory/paging.hpp"
 
 #include <stdarg.h>
 
 #include "lib/mem.hpp"
-#include "../../arch/x86_64/memory/paging.hpp"
 #include "kernel/memory/physical_allocator.hpp"
 #include "kernel/time.hpp"
 
@@ -13,80 +14,12 @@ constexpr uint32_t kDefaultScale = 2;
 constexpr uint16_t kDefaultGlyphWidth = 8;
 constexpr uint16_t kDefaultGlyphHeight = 8;
 constexpr uint16_t kDefaultGlyphCount = 128;
-constexpr uint8_t kMemoryModelRgb = 1;
 constexpr size_t kPageSize = 0x1000;
 constexpr uint64_t kCursorBlinkMilliseconds = 500;
 
 size_t bytes_per_pixel(const Framebuffer* fb) {
-    if (fb == nullptr || fb->bpp == 0) {
-        return 4;
-    }
-    return static_cast<size_t>((fb->bpp + 7) / 8);
+    return fb == nullptr ? 0 : framebuffer_renderer::bytes_per_pixel(*fb);
 }
-
-uint32_t scale_component(uint8_t value, uint8_t bits) {
-    if (bits == 0) {
-        return 0;
-    }
-    if (bits >= 8) {
-        return static_cast<uint32_t>(value) << (bits - 8);
-    }
-    uint32_t max_value = (1u << bits) - 1u;
-    return (static_cast<uint32_t>(value) * max_value + 127u) / 255u;
-}
-
-uint64_t pack_color(const Framebuffer* fb, uint32_t argb) {
-    if (fb == nullptr) {
-        return argb;
-    }
-
-    if (fb->memory_model != kMemoryModelRgb) {
-        return argb;
-    }
-
-    uint8_t red = static_cast<uint8_t>((argb >> 16) & 0xFF);
-    uint8_t green = static_cast<uint8_t>((argb >> 8) & 0xFF);
-    uint8_t blue = static_cast<uint8_t>(argb & 0xFF);
-
-    uint64_t packed = 0;
-    packed |= static_cast<uint64_t>(
-                  scale_component(red, fb->red_mask_size))
-              << fb->red_mask_shift;
-    packed |= static_cast<uint64_t>(
-                  scale_component(green, fb->green_mask_size))
-              << fb->green_mask_shift;
-    packed |= static_cast<uint64_t>(
-                  scale_component(blue, fb->blue_mask_size))
-              << fb->blue_mask_shift;
-    return packed;
-}
-
-inline void store_pixel(uint8_t* dst, size_t bpp, uint64_t packed_color) {
-    for (size_t i = 0; i < bpp; ++i) {
-        dst[i] = static_cast<uint8_t>((packed_color >> (8 * i)) & 0xFFu);
-    }
-}
-
-void fill_span(uint8_t* dst,
-               size_t pixel_count,
-               size_t bpp,
-               uint64_t packed_color) {
-    if (dst == nullptr || pixel_count == 0 || bpp == 0) {
-        return;
-    }
-
-    size_t total_bytes = pixel_count * bpp;
-    store_pixel(dst, bpp, packed_color);
-    size_t filled = bpp;
-
-    while (filled < total_bytes) {
-        size_t copy = (filled < total_bytes - filled) ? filled
-                                                      : (total_bytes - filled);
-        memcpy(dst + filled, dst, copy);
-        filled += copy;
-    }
-}
-
 
 void fill_rect(Framebuffer* fb,
                size_t x,
@@ -94,45 +27,9 @@ void fill_rect(Framebuffer* fb,
                size_t width,
                size_t height,
                uint32_t color) {
-    if (fb == nullptr || fb->base == nullptr) {
-        return;
-    }
-    if (width == 0 || height == 0) {
-        return;
-    }
-
-    size_t bpp = bytes_per_pixel(fb);
-    if (bpp == 0) {
-        return;
-    }
-
-    if (x >= fb->width || y >= fb->height) {
-        return;
-    }
-
-    if (width > fb->width - x) {
-        width = fb->width - x;
-    }
-
-    uint64_t packed = pack_color(fb, color);
-    for (size_t row = 0; row < height; ++row) {
-        size_t py = y + row;
-        if (py >= fb->height) {
-            break;
-        }
-
-        uint8_t* dst = fb->base + py * fb->pitch + x * bpp;
-        size_t max_bytes = fb->pitch - x * bpp;
-        size_t row_pixels = width;
-        size_t needed_bytes = row_pixels * bpp;
-        if (needed_bytes > max_bytes) {
-            row_pixels = max_bytes / bpp;
-            if (row_pixels == 0) {
-                continue;
-            }
-        }
-
-        fill_span(dst, row_pixels, bpp, packed);
+    if (fb != nullptr) {
+        framebuffer_renderer::fill_rect(
+            *fb, x, y, width, height, color);
     }
 }
 
@@ -465,40 +362,22 @@ void Console::draw_char(char c, size_t x, size_t y) {
         return;
     }
 
-    uint64_t packed_fg = pack_color(target, fg_color);
-    uint64_t packed_bg = pack_color(target, bg_color);
-
-    for (size_t row = 0; row < font_info.height; ++row) {
-        for (uint32_t dy = 0; dy < font_scale; ++dy) {
-            size_t py = base_py + static_cast<size_t>(row) * font_scale + dy;
-            if (py >= target->height) {
-                continue;
-            }
-
-            uint8_t* dst = target->base + py * target->pitch + base_px * bpp;
-            size_t px_offset = 0;
-            for (size_t col = 0;
-                 col < font_info.width && px_offset < glyph_draw_width;
-                 ++col) {
-                bool bit_set = font_pixel(uc, col, row);
-                size_t span = static_cast<size_t>(font_scale);
-                if (px_offset + span > glyph_draw_width) {
-                    span = glyph_draw_width - px_offset;
-                }
-                fill_span(dst + px_offset * bpp,
-                          span,
-                          bpp,
-                          bit_set ? packed_fg : packed_bg);
-                px_offset += span;
-            }
-            if (px_offset < glyph_draw_width) {
-                fill_span(dst + px_offset * bpp,
-                          glyph_draw_width - px_offset,
-                          bpp,
-                          packed_bg);
-            }
-        }
-    }
+    const framebuffer_renderer::BitmapFont font{
+        font_data,
+        font_info.width,
+        font_info.height,
+        font_info.glyph_count,
+        font_info.bytes_per_row,
+        (font_info.flags & descriptor_defs::kConsoleFontMsbFirst) != 0,
+    };
+    framebuffer_renderer::draw_glyph(*target,
+                                     font,
+                                     uc,
+                                     base_px,
+                                     base_py,
+                                     font_scale,
+                                     fg_color,
+                                     bg_color);
 
     // fill line spacing with background colour
     size_t gap_start_y = base_py + glyph_height;
@@ -576,22 +455,6 @@ bool Console::set_scale(uint32_t new_scale) {
 
 uint32_t Console::get_scale() const {
     return font_scale;
-}
-
-bool Console::font_pixel(uint8_t glyph, size_t x, size_t y) const {
-    if (font_data == nullptr || glyph >= font_info.glyph_count ||
-        x >= font_info.width || y >= font_info.height) {
-        return false;
-    }
-    size_t glyph_bytes = static_cast<size_t>(font_info.height) *
-                         font_info.bytes_per_row;
-    size_t offset = static_cast<size_t>(glyph) * glyph_bytes +
-                    y * font_info.bytes_per_row + x / 8;
-    size_t bit = x % 8;
-    if ((font_info.flags & descriptor_defs::kConsoleFontMsbFirst) != 0) {
-        bit = 7 - bit;
-    }
-    return (font_data[offset] & (1u << bit)) != 0;
 }
 
 bool Console::set_font(const descriptor_defs::ConsoleFont& new_font,
