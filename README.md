@@ -1,5 +1,5 @@
 # neutrino
-Neutrino is a novel, x86_64 kernel written in C++. More information to come
+Neutrino is a general-purpose, independently developed operating system written in C++ with a unique resource-based approach to hardware
 
 ## Build commands
 
