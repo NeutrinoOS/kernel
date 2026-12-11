@@ -1,5 +1,6 @@
 // Runs as PID 1 under the production kernel, through the normal ELF loader.
 #include "syscall.hpp"
+#include "../syscall_errors.hpp"
 
 namespace {
 uint32_t serial_handle;
@@ -30,7 +31,7 @@ long run_media_tool(const char* path, const char* arguments, char* capture = nul
     const ProcessStdioConfig stdio{kInvalidDescriptor, static_cast<uint32_t>(pipe), static_cast<uint32_t>(pipe), 0};
     const long pid = child_with_stdio(path, arguments, 0, "@sys", &stdio);
     if (pid < 0) fail("media child spawn");
-    long status = -2;
+    long status = -NEUTRINO_EAGAIN;
     for (size_t attempt = 0; attempt < 3000; ++attempt) {
         char output[512];
         long length;
@@ -44,12 +45,12 @@ long run_media_tool(const char* path, const char* arguments, char* capture = nul
                 capture[captured] = '\0';
             }
         }
-        if (status != -2) {
+        if (status != -NEUTRINO_EAGAIN) {
             descriptor_close(static_cast<uint32_t>(pipe));
             return status < 0 ? -1 : status & 0xffff;
         }
         status = process_wait_child(static_cast<uint32_t>(pid), true);
-        if (status == -2) sleep_ms(10);
+        if (status == -NEUTRINO_EAGAIN) sleep_ms(10);
     }
     fail("media child timeout");
 }
@@ -69,6 +70,8 @@ int main(uint64_t, uint64_t) {
     if (handle < 0) return 1;
     serial_handle = static_cast<uint32_t>(handle);
     message("ARM64 userspace: entered EL0\n");
+    if (const char* error = check_syscall_errors()) fail(error);
+    message("ARM64 userspace: syscall error contract ok\n");
     // This image needs secure randomness for credential generation and TLS.
     // Test the userspace syscall, including partial words and kernel chunks.
     uint8_t random_first[513]{}, random_second[513]{};

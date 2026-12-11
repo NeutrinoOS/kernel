@@ -1,4 +1,5 @@
 #include "syscall_table.hpp"
+#include <neutrino/error.h>
 
 #include "drivers/log/logging.hpp"
 #include "drivers/fs/block_cache.hpp"
@@ -31,8 +32,8 @@ namespace syscall {
 
 namespace {
 
-constexpr uint64_t kAbiMajor = 2;
-constexpr uint64_t kAbiMinor = 3;
+constexpr uint64_t kAbiMajor = 3;
+constexpr uint64_t kAbiMinor = 0;
 
 class PrincipalRefGuard {
 public:
@@ -630,9 +631,28 @@ void install_standard_descriptors(process::Task& parent,
     }
 }
 
+int64_t copy_settings_output(process::Task& proc, const SyscallFrame& frame,
+                             const char* value, size_t length) {
+    uint64_t output = syscall::argument(frame, 1);
+    uint64_t capacity = syscall::argument(frame, 2);
+    if (output == 0) return capacity == 0 ? static_cast<int64_t>(length) : -NEUTRINO_EFAULT;
+    if (capacity < length) return -NEUTRINO_ERANGE;
+    return vm::copy_to_user(proc.address_space, output, value, length)
+               ? static_cast<int64_t>(length) : -NEUTRINO_EFAULT;
+}
+
 }  // namespace
 
 Result handle_syscall(SyscallFrame& frame) {
+    if (syscall::syscall_number(frame) > static_cast<uint64_t>(SystemCall::MemoryWriteExecuteEnable)) {
+        syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOSYS);
+        return Result::Continue;
+    }
+    if (process::current() == nullptr &&
+        syscall::syscall_number(frame) > static_cast<uint64_t>(SystemCall::AbiMinor)) {
+        syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+        return Result::Continue;
+    }
     switch (static_cast<SystemCall>(syscall::syscall_number(frame))) {
         case SystemCall::AbiMajor: {
             syscall::result_register(frame) = kAbiMajor;
@@ -646,7 +666,7 @@ Result handle_syscall(SyscallFrame& frame) {
             process::Task* proc = process::current();
             if (proc == nullptr || syscall::argument(frame, 0) == 0 ||
                 syscall::argument(frame, 1) < sizeof(SystemInfo)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(syscall::argument(frame, 0) == 0 ? -NEUTRINO_EFAULT : -NEUTRINO_EINVAL);
                 return Result::Continue;
             }
 
@@ -663,7 +683,7 @@ Result handle_syscall(SyscallFrame& frame) {
                               sizeof(info.machine),
                               platform::hardware::architecture_name);
             if (!vm::copy_to_user(proc->address_space, syscall::argument(frame, 0), &info, sizeof(info))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             syscall::result_register(frame) = 0;
@@ -675,7 +695,7 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t local_id = 0;
             if (proc == nullptr ||
                 !current_user_settings_identity(*proc, machine_id, local_id)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
@@ -684,7 +704,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       key,
                                       sizeof(key))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             char value[config::kMaxValueLength];
@@ -695,23 +715,10 @@ Result handle_syscall(SyscallFrame& frame) {
                                        value,
                                        sizeof(value),
                                        value_length)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOENT);
                 return Result::Continue;
             }
-            if (syscall::argument(frame, 1) == 0) {
-                if (syscall::argument(frame, 2) != 0) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                    return Result::Continue;
-                }
-            } else if (syscall::argument(frame, 2) < value_length ||
-                       !vm::copy_to_user(proc->address_space,
-                                         syscall::argument(frame, 1),
-                                         value,
-                                         value_length)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                return Result::Continue;
-            }
-            syscall::result_register(frame) = value_length;
+            syscall::result_register(frame) = static_cast<uint64_t>(copy_settings_output(*proc, frame, value, value_length));
             return Result::Continue;
         }
         case SystemCall::SettingsSet: {
@@ -720,7 +727,7 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t local_id = 0;
             if (proc == nullptr ||
                 !current_user_settings_identity(*proc, machine_id, local_id)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
@@ -734,7 +741,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                                       value,
                                       sizeof(value))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             syscall::result_register(frame) = settings::set_user_string_and_save(machine_id,
@@ -742,26 +749,25 @@ Result handle_syscall(SyscallFrame& frame) {
                                                             key,
                                                             value)
                             ? 0
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::MachineSettingsGet: {
             process::Task* proc = process::current();
             if (proc == nullptr || !allow_machine_settings_read(*proc)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             char value[config::kMaxValueLength];
             size_t value_length = 0;
-            if (!vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 0)), key, sizeof(key)) ||
-                !settings::copy_string(key, value, sizeof(value), value_length) ||
-                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
-                 (syscall::argument(frame, 2) < value_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), value, value_length)))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                return Result::Continue;
+            if (!vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 0)), key, sizeof(key))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
+            } else if (!settings::copy_string(key, value, sizeof(value), value_length)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOENT);
+            } else {
+                syscall::result_register(frame) = static_cast<uint64_t>(copy_settings_output(*proc, frame, value, value_length));
             }
-            syscall::result_register(frame) = value_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsSet: {
@@ -770,17 +776,17 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::SystemWriteSettings,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             char value[config::kMaxValueLength];
             if (!vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 0)), key, sizeof(key)) ||
                 !vm::copy_user_string(proc->address_space, reinterpret_cast<const char*>(syscall::argument(frame, 1)), value, sizeof(value))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
-            syscall::result_register(frame) = settings::set_string_and_save(key, value) ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = settings::set_string_and_save(key, value) ? 0 : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::SettingsKeyAt: {
@@ -788,36 +794,31 @@ Result handle_syscall(SyscallFrame& frame) {
             uint64_t machine_id = 0;
             uint64_t local_id = 0;
             if (proc == nullptr || !current_user_settings_identity(*proc, machine_id, local_id)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             size_t key_length = 0;
-            if (!settings::copy_user_key(machine_id, local_id, static_cast<size_t>(syscall::argument(frame, 0)),
-                                         key, sizeof(key), key_length) ||
-                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
-                 (syscall::argument(frame, 2) < key_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), key, key_length)))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                return Result::Continue;
+            if (!settings::copy_user_key(machine_id, local_id, static_cast<size_t>(syscall::argument(frame, 0)), key, sizeof(key), key_length)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOENT);
+            } else {
+                syscall::result_register(frame) = static_cast<uint64_t>(copy_settings_output(*proc, frame, key, key_length));
             }
-            syscall::result_register(frame) = key_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsKeyAt: {
             process::Task* proc = process::current();
             if (proc == nullptr || !allow_machine_settings_read(*proc)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char key[config::kMaxKeyLength];
             size_t key_length = 0;
-            if (!settings::copy_key(static_cast<size_t>(syscall::argument(frame, 0)), key, sizeof(key), key_length) ||
-                (syscall::argument(frame, 1) == 0 ? syscall::argument(frame, 2) != 0 :
-                 (syscall::argument(frame, 2) < key_length || !vm::copy_to_user(proc->address_space, syscall::argument(frame, 1), key, key_length)))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                return Result::Continue;
+            if (!settings::copy_key(static_cast<size_t>(syscall::argument(frame, 0)), key, sizeof(key), key_length)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOENT);
+            } else {
+                syscall::result_register(frame) = static_cast<uint64_t>(copy_settings_output(*proc, frame, key, key_length));
             }
-            syscall::result_register(frame) = key_length;
             return Result::Continue;
         }
         case SystemCall::MachineSettingsAccess: {
@@ -844,12 +845,13 @@ Result handle_syscall(SyscallFrame& frame) {
             return Result::Reschedule;
         }
         case SystemCall::Yield: {
+            syscall::result_register(frame) = 0;
             return Result::Reschedule;
         }
         case SystemCall::Sleep: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
 
@@ -872,14 +874,14 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DescriptorOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t type = static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFu);
             capabilities::CapabilityKind required{};
             if (descriptor_type_capability(type, required) &&
                 !require_capability(*proc, required, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -892,14 +894,14 @@ Result handle_syscall(SyscallFrame& frame) {
                                  syscall::argument(frame, 2),
                                  syscall::argument(frame, 3));
             syscall::result_register(frame) = (handle == descriptor::kInvalidHandle)
-                            ? static_cast<uint64_t>(-1)
+                            ? static_cast<uint64_t>(-NEUTRINO_ENODEV)
                             : static_cast<uint64_t>(handle);
             return Result::Continue;
         }
         case SystemCall::DescriptorRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t handle =
@@ -922,7 +924,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DescriptorWrite: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t handle =
@@ -932,7 +934,7 @@ Result handle_syscall(SyscallFrame& frame) {
                      *proc,
                      capabilities::CapabilityKind::StorageRawWrite,
                      frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -953,7 +955,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DescriptorClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -962,13 +964,13 @@ Result handle_syscall(SyscallFrame& frame) {
                                         proc->resources->descriptors,
                                         static_cast<uint32_t>(syscall::argument(frame, 0) &
                                                                0xFFFFFFFFu));
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::DescriptorGetType: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -979,13 +981,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
                 type);
             syscall::result_register(frame) =
-                ok ? static_cast<uint64_t>(type) : static_cast<uint64_t>(-1);
+                ok ? static_cast<uint64_t>(type) : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::DescriptorTestFlag: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -997,7 +999,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 static_cast<uint64_t>(syscall::argument(frame, 1)),
                 value);
             if (!ok) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EBADF);
             } else {
                 syscall::result_register(frame) = value ? 1 : 0;
             }
@@ -1006,7 +1008,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DescriptorGetFlags: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -1018,13 +1020,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 syscall::argument(frame, 1) != 0,
                 flags);
             syscall::result_register(frame) =
-                ok ? flags : static_cast<uint64_t>(-1);
+                ok ? flags : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::DescriptorGetProperty: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t handle =
@@ -1038,13 +1040,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 static_cast<uint32_t>(syscall::argument(frame, 1) & 0xFFFFFFFFu),
                 syscall::argument(frame, 2),
                 syscall::argument(frame, 3));
-            syscall::result_register(frame) = (result == 0) ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::DescriptorSetProperty: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t handle =
@@ -1065,7 +1067,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::SystemWriteSettings,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -1077,13 +1079,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 property,
                 syscall::argument(frame, 2),
                 syscall::argument(frame, 3));
-            syscall::result_register(frame) = (result == 0) ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(result));
             return Result::Continue;
         }
         case SystemCall::DescriptorWait: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             sync::LockGuard descriptor_guard(
@@ -1103,7 +1105,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::Mount: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             if (!require_capability(
@@ -1114,7 +1116,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::StorageRawRead,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
@@ -1123,7 +1125,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     static_cast<uint32_t>(syscall::argument(frame, 0) & 0xFFFFFFFFu),
                     device)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EBADF);
                 return Result::Continue;
             }
 
@@ -1135,7 +1137,7 @@ Result handle_syscall(SyscallFrame& frame) {
                         reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                         mount_name,
                         sizeof(mount_name))) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                     return Result::Continue;
                 }
                 if (mount_name[0] != '\0') {
@@ -1144,13 +1146,13 @@ Result handle_syscall(SyscallFrame& frame) {
             }
 
             bool ok = fs::mount_block_device(device, mount_name_ptr);
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::RescanBlockDevices: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             if (!require_capability(
@@ -1165,18 +1167,18 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::StorageRawRead,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
                 return Result::Continue;
             }
             size_t mounted = 0;
             bool ok = fs::mount_requested_filesystems(nullptr, nullptr, 0, mounted);
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::FileOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1188,7 +1190,7 @@ Result handle_syscall(SyscallFrame& frame) {
             process::Task* proc = process::current();
             uint32_t flags = static_cast<uint32_t>(syscall::argument(frame, 1));
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int32_t handle = file_io::open_file(
@@ -1201,7 +1203,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileSeek: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result = file_io::seek_file(
@@ -1212,58 +1214,43 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) = static_cast<uint64_t>(result);
             return Result::Continue;
         }
-        case SystemCall::FileStat: {
-            process::Task* proc = process::current();
-            file_io::Metadata metadata{};
-            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
-                !file_io::stat_file(
-                    *proc, static_cast<uint32_t>(syscall::argument(frame, 0)), metadata) ||
-                !vm::copy_to_user(proc->address_space,
-                                  syscall::argument(frame, 1),
-                                  &metadata,
-                                  sizeof(metadata))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                return Result::Continue;
-            }
-            syscall::result_register(frame) = 0;
-            return Result::Continue;
-        }
+        case SystemCall::FileStat:
         case SystemCall::PathStat: {
             process::Task* proc = process::current();
-            file_io::Metadata metadata{};
-            if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
-                !file_io::stat_path(
-                    *proc, reinterpret_cast<const char*>(syscall::argument(frame, 0)), metadata) ||
-                !vm::copy_to_user(proc->address_space,
-                                  syscall::argument(frame, 1),
-                                  &metadata,
-                                  sizeof(metadata))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+            if (proc == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
-            syscall::result_register(frame) = 0;
+            file_io::Metadata metadata{};
+            int64_t status = static_cast<SystemCall>(syscall::syscall_number(frame)) == SystemCall::FileStat
+                ? file_io::stat_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)), metadata)
+                : file_io::stat_path(*proc, reinterpret_cast<const char*>(syscall::argument(frame, 0)), metadata);
+            if (status == 0 && !vm::copy_to_user(proc->address_space,
+                    syscall::argument(frame, 1), &metadata, sizeof(metadata))) {
+                status = -NEUTRINO_EFAULT;
+            }
+            syscall::result_register(frame) = static_cast<uint64_t>(status);
             return Result::Continue;
         }
         case SystemCall::FileClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             bool ok =
                 file_io::close_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)));
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::FileSync: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
-            bool ok =
-                file_io::sync_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)));
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(
+                file_io::sync_file(*proc, static_cast<uint32_t>(syscall::argument(frame, 0)))));
             return Result::Continue;
         }
         case SystemCall::Sync: {
@@ -1272,11 +1259,11 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::StorageManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             bool ok = fs::block_cache::flush_all();
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::Shutdown: {
@@ -1285,7 +1272,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::SystemPower,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             bool ok = fs::block_cache::flush_all();
@@ -1301,19 +1288,19 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ModuleLoad: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             if (!require_capability(*proc,
                                     capabilities::CapabilityKind::ModuleLoad,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
             const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             if (path_user == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             char path_input[path_util::kMaxPathLength];
@@ -1322,18 +1309,18 @@ Result handle_syscall(SyscallFrame& frame) {
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
             char resolved[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENAMETOOLONG);
                 return Result::Continue;
             }
 
             if (!kernel_module::load_from_file(resolved)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
                 return Result::Continue;
             }
             driver_registry::probe_pci_drivers();
@@ -1347,7 +1334,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::SystemMonitor,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             syscall::result_register(frame) = static_cast<uint64_t>(kernel_module::loaded_count());
@@ -1360,20 +1347,20 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::SystemMonitor,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
             kernel_module::ModuleInfo info{};
             if (!kernel_module::info_at(static_cast<size_t>(syscall::argument(frame, 0)), info)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOENT);
                 return Result::Continue;
             }
             if (!vm::copy_to_user(proc->address_space,
                                   syscall::argument(frame, 1),
                                   &info,
                                   sizeof(info))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             syscall::result_register(frame) = 0;
@@ -1382,7 +1369,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result =
@@ -1396,7 +1383,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileReadAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result = file_io::read_file_at(
@@ -1411,7 +1398,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileWrite: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result =
@@ -1425,7 +1412,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1436,11 +1423,11 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessExec: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             if (!require_capability(*proc, capabilities::CapabilityKind::ProcessSpawn, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1455,13 +1442,13 @@ Result handle_syscall(SyscallFrame& frame) {
                                       cwd_user,
                                       nullptr,
                                       child_principal)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             PrincipalRefGuard child_principal_ref(child_principal);
 
             if (path_user == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
@@ -1471,19 +1458,19 @@ Result handle_syscall(SyscallFrame& frame) {
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
             char resolved_exec[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved_exec)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENAMETOOLONG);
                 return Result::Continue;
             }
 
             process::Task* child = process::allocate();
             if (child == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EAGAIN);
                 return Result::Continue;
             }
 
@@ -1519,7 +1506,7 @@ Result handle_syscall(SyscallFrame& frame) {
 
             if (!loader::load_file_into_process(resolved_exec, *child)) {
                 process::reclaim(*child);
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOEXEC);
                 return Result::Continue;
             }
             inherit_standard_descriptors(*proc, *child);
@@ -1552,11 +1539,11 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::Child: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             if (!require_capability(*proc, capabilities::CapabilityKind::ProcessSpawn, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
 
@@ -1575,13 +1562,13 @@ Result handle_syscall(SyscallFrame& frame) {
                                       cwd_user,
                                       &stdio,
                                       child_principal)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             PrincipalRefGuard child_principal_ref(child_principal);
 
             if (path_user == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
@@ -1591,19 +1578,19 @@ Result handle_syscall(SyscallFrame& frame) {
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
             char resolved_exec[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved_exec)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENAMETOOLONG);
                 return Result::Continue;
             }
 
             process::Task* child = process::allocate();
             if (child == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EAGAIN);
                 return Result::Continue;
             }
 
@@ -1639,7 +1626,7 @@ Result handle_syscall(SyscallFrame& frame) {
 
             if (!loader::load_file_into_process(resolved_exec, *child)) {
                 process::reclaim(*child);
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOEXEC);
                 return Result::Continue;
             }
             inherit_standard_descriptors(*proc, *child);
@@ -1673,13 +1660,13 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessSetCwd: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
 
             const char* path_user = reinterpret_cast<const char*>(syscall::argument(frame, 0));
             if (path_user == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
@@ -1689,13 +1676,13 @@ Result handle_syscall(SyscallFrame& frame) {
                                       path_input,
                                       sizeof(path_input)) ||
                 path_input[0] == '\0') {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
             char resolved[path_util::kMaxPathLength];
             if (!build_process_path(*proc, path_input, resolved)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENAMETOOLONG);
                 return Result::Continue;
             }
 
@@ -1711,14 +1698,14 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessGetCwd: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
 
             char* buffer = reinterpret_cast<char*>(syscall::argument(frame, 0));
             uint64_t buffer_size = syscall::argument(frame, 1);
             if (buffer == nullptr || buffer_size == 0) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(buffer == nullptr ? -NEUTRINO_EFAULT : -NEUTRINO_EINVAL);
                 return Result::Continue;
             }
 
@@ -1726,23 +1713,20 @@ Result handle_syscall(SyscallFrame& frame) {
             snapshot_cwd(*proc, cwd);
             char user_cwd[path_util::kMaxPathLength];
             if (!path_util::build_user_path(cwd, user_cwd)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ERANGE);
                 return Result::Continue;
             }
             size_t cwd_len = string_util::length(user_cwd);
             if (cwd_len + 1 > buffer_size) {
-                if (buffer_size == 0) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
-                    return Result::Continue;
-                }
-                cwd_len = static_cast<size_t>(buffer_size - 1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ERANGE);
+                return Result::Continue;
             }
 
             if (!vm::copy_to_user(proc->address_space,
                                   reinterpret_cast<uint64_t>(buffer),
                                   user_cwd,
                                   cwd_len)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             const char terminator = '\0';
@@ -1750,7 +1734,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                   reinterpret_cast<uint64_t>(buffer) + cwd_len,
                                   &terminator,
                                   sizeof(terminator))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             syscall::result_register(frame) = static_cast<uint64_t>(cwd_len);
@@ -1759,7 +1743,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryOpen: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1770,7 +1754,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryRead: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result =
@@ -1783,18 +1767,18 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryClose: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             bool ok = file_io::close_directory(*proc,
                                                static_cast<uint32_t>(syscall::argument(frame, 0)));
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::DirectoryOpenRoot: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int32_t handle = file_io::open_directory_root(*proc);
@@ -1804,7 +1788,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryOpenAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
@@ -1816,7 +1800,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileOpenAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
@@ -1828,7 +1812,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileCreateAt: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             uint32_t parent = static_cast<uint32_t>(syscall::argument(frame, 0));
@@ -1840,19 +1824,17 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::DirectoryCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
-            syscall::result_register(frame) = file_io::create_directory(*proc, path)
-                            ? 0
-                            : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(file_io::create_directory(*proc, path)));
             return Result::Continue;
         }
         case SystemCall::FileRemove: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1864,7 +1846,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileGetAcl: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             syscall::result_register(frame) = static_cast<uint64_t>(file_io::get_acl(
@@ -1877,22 +1859,20 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FileSetAcl: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
-            syscall::result_register(frame) = file_io::set_acl(
+            syscall::result_register(frame) = static_cast<uint64_t>(static_cast<int64_t>(file_io::set_acl(
                             *proc,
                             reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                             syscall::argument(frame, 1),
-                            syscall::argument(frame, 2))
-                            ? 0
-                            : static_cast<uint64_t>(-1);
+                            syscall::argument(frame, 2))));
             return Result::Continue;
         }
         case SystemCall::DirectoryRemove: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             const char* path = reinterpret_cast<const char*>(syscall::argument(frame, 0));
@@ -1906,7 +1886,7 @@ Result handle_syscall(SyscallFrame& frame) {
             if (proc == nullptr) {
                 log_message(LogLevel::Warn,
                             "TimeGet: no current process");
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
 
@@ -1919,13 +1899,13 @@ Result handle_syscall(SyscallFrame& frame) {
                             static_cast<unsigned long long>(syscall::argument(frame, 0)),
                             static_cast<unsigned long long>(out_size),
                             sizeof(NeutrinoWallTime));
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(out_time == nullptr ? -NEUTRINO_EFAULT : -NEUTRINO_EINVAL);
                 return Result::Continue;
             }
 
             NeutrinoWallTime snapshot{};
             if (!timekeeping::snapshot(snapshot)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
                 return Result::Continue;
             }
             if (!vm::copy_to_user(proc->address_space,
@@ -1938,7 +1918,7 @@ Result handle_syscall(SyscallFrame& frame) {
                             static_cast<unsigned long long>(proc->address_space),
                             static_cast<unsigned long long>(syscall::argument(frame, 0)),
                             sizeof(snapshot));
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
@@ -1955,14 +1935,14 @@ Result handle_syscall(SyscallFrame& frame) {
                 if (!timekeeping::snapshot(snapshot) ||
                     snapshot.unix_seconds >
                         (UINT64_MAX - snapshot.nanoseconds) / 1000000000ull) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
                     return Result::Continue;
                 }
                 syscall::result_register(frame) = snapshot.unix_seconds * 1000000000ull +
                             snapshot.nanoseconds;
                 return Result::Continue;
             }
-            syscall::result_register(frame) = static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::RandomGet: {
@@ -1972,7 +1952,7 @@ Result handle_syscall(SyscallFrame& frame) {
             constexpr size_t kMaxRandomRequest = 1024 * 1024;
             if (proc == nullptr || length > kMaxRandomRequest ||
                 (length != 0 && user_address == 0)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(length > kMaxRandomRequest ? -NEUTRINO_EINVAL : -NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             if (length != 0 &&
@@ -1980,7 +1960,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                           user_address,
                                           length,
                                           true)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
 
@@ -1991,13 +1971,17 @@ Result handle_syscall(SyscallFrame& frame) {
                 if (chunk > sizeof(buffer)) {
                     chunk = sizeof(buffer);
                 }
-                if (!kernel_random::secure_fill(buffer, chunk) ||
-                    !vm::copy_to_user(proc->address_space,
+                if (!kernel_random::secure_fill(buffer, chunk)) {
+                    memset(buffer, 0, sizeof(buffer));
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
+                    return Result::Continue;
+                }
+                if (!vm::copy_to_user(proc->address_space,
                                       user_address + offset,
                                       buffer,
                                       chunk)) {
                     memset(buffer, 0, sizeof(buffer));
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                     return Result::Continue;
                 }
                 offset += chunk;
@@ -2009,9 +1993,18 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::MapAnonymous: {
             process::Task* proc = process::current();
             uint64_t flags = syscall::argument(frame, 1);
+            if (proc == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+                return Result::Continue;
+            }
+            if ((flags & ~(vm::kMapWrite | vm::kMapExecute)) != 0 ||
+                syscall::argument(frame, 0) == 0) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+                return Result::Continue;
+            }
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             size_t length = static_cast<size_t>(syscall::argument(frame, 0));
@@ -2027,7 +2020,7 @@ Result handle_syscall(SyscallFrame& frame) {
                             length,
                             static_cast<unsigned long long>(addr));
             }
-            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
+            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-NEUTRINO_ENOMEM) : addr;
             return Result::Continue;
         }
         case SystemCall::DynamicLoad: {
@@ -2038,10 +2031,11 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       path,
                                       sizeof(path))) {
-                syscall::result_register(frame) = 0;
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
-            syscall::result_register(frame) = loader::dynamic_load(*proc, path);
+            uint64_t address = loader::dynamic_load(*proc, path);
+            syscall::result_register(frame) = address != 0 ? address : static_cast<uint64_t>(-NEUTRINO_ENOENT);
             return Result::Continue;
         }
         case SystemCall::DynamicSymbol: {
@@ -2052,25 +2046,41 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 1)),
                                       symbol,
                                       sizeof(symbol))) {
-                syscall::result_register(frame) = 0;
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
-            syscall::result_register(frame) = loader::dynamic_symbol(*proc, syscall::argument(frame, 0), symbol);
+            uint64_t address = loader::dynamic_symbol(*proc, syscall::argument(frame, 0), symbol);
+            syscall::result_register(frame) = address != 0 ? address : static_cast<uint64_t>(-NEUTRINO_ENOENT);
             return Result::Continue;
         }
         case SystemCall::DynamicClose: {
             process::Task* proc = process::current();
             syscall::result_register(frame) = proc != nullptr && loader::dynamic_close(*proc, syscall::argument(frame, 0))
                             ? 0
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EBADF);
             return Result::Continue;
         }
         case SystemCall::MapAt: {
             process::Task* proc = process::current();
             uint64_t flags = syscall::argument(frame, 2);
+            if (proc == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+                return Result::Continue;
+            }
+            if ((flags & ~(vm::kMapWrite | vm::kMapExecute)) != 0 ||
+                syscall::argument(frame, 1) == 0) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+                return Result::Continue;
+            }
+            if (syscall::argument(frame, 0) != 0 &&
+                ((syscall::argument(frame, 0) & 4095u) != 0 ||
+                 !vm::is_user_range(syscall::argument(frame, 0), syscall::argument(frame, 1)))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+                return Result::Continue;
+            }
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             size_t length = static_cast<size_t>(syscall::argument(frame, 1));
@@ -2079,24 +2089,37 @@ Result handle_syscall(SyscallFrame& frame) {
                     ? vm::map_at(
                           proc->address_space, syscall::argument(frame, 0), length, flags)
                     : 0;
-            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-1) : addr;
+            syscall::result_register(frame) = (addr == 0) ? static_cast<uint64_t>(-NEUTRINO_ENOMEM) : addr;
             return Result::Continue;
         }
         case SystemCall::Unmap: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             bool ok = vm::unmap_region(proc->address_space,
                                        syscall::argument(frame, 0),
                                        static_cast<size_t>(syscall::argument(frame, 1)));
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::ProtectMemory: {
             process::Task* proc = process::current();
             uint64_t flags = syscall::argument(frame, 2);
+            if (proc == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+                return Result::Continue;
+            }
+            if ((flags & ~(vm::kMapWrite | vm::kMapExecute)) != 0 ||
+                syscall::argument(frame, 1) == 0) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+                return Result::Continue;
+            }
+            if (!mapping_flags_allowed(*proc, flags, frame)) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
+                return Result::Continue;
+            }
             if (proc == nullptr || syscall::argument(frame, 1) == 0 ||
                 !mapping_flags_allowed(*proc, flags, frame) ||
                 !vm::set_user_region_writable(
@@ -2105,7 +2128,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !vm::set_user_region_executable(
                     proc->address_space, syscall::argument(frame, 0), syscall::argument(frame, 1),
                     (flags & vm::kMapExecute) != 0)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 if (proc != nullptr &&
                     (flags & (vm::kMapWrite | vm::kMapExecute)) ==
                         (vm::kMapWrite | vm::kMapExecute)) {
@@ -2131,13 +2154,22 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::MapFilePrivate: {
             process::Task* proc = process::current();
             uint64_t flags = syscall::argument(frame, 3);
+            if (proc == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+                return Result::Continue;
+            }
+            if ((flags & ~(vm::kMapWrite | vm::kMapExecute)) != 0 ||
+                syscall::argument(frame, 2) == 0) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+                return Result::Continue;
+            }
             if (proc == nullptr ||
                 !mapping_flags_allowed(*proc, flags, frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             size_t length = static_cast<size_t>(syscall::argument(frame, 2));
-            uint64_t addr =
+            int64_t addr =
                 mapping_within_limit(*proc, length)
                     ? file_io::map_file_private(
                           *proc,
@@ -2145,8 +2177,8 @@ Result handle_syscall(SyscallFrame& frame) {
                           syscall::argument(frame, 1),
                           length,
                           flags)
-                    : 0;
-            syscall::result_register(frame) = addr == 0 ? static_cast<uint64_t>(-1) : addr;
+                    : -NEUTRINO_ENOMEM;
+            syscall::result_register(frame) = static_cast<uint64_t>(addr);
             return Result::Continue;
         }
         case SystemCall::MemoryWriteExecuteEnable: {
@@ -2156,7 +2188,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::MemoryWriteExecute,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             {
@@ -2169,7 +2201,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ThreadCreate: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             process::Task* thread = process::create_user_thread(
@@ -2180,7 +2212,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 syscall::argument(frame, 3));
             syscall::result_register(frame) = thread != nullptr
                             ? static_cast<uint64_t>(thread->tid)
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EAGAIN);
             return Result::Continue;
         }
         case SystemCall::ThreadExit: {
@@ -2190,16 +2222,16 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ThreadJoin: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
-            int64_t result = -1;
+            int64_t result = -NEUTRINO_EFAULT;
             bool blocked = false;
             if (!process::join_thread(*proc,
                                       static_cast<uint32_t>(syscall::argument(frame, 0)),
                                       result,
                                       blocked)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             if (blocked) {
@@ -2214,13 +2246,13 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) = proc != nullptr && process::detach_thread(
                             *proc, static_cast<uint32_t>(syscall::argument(frame, 0)))
                             ? 0
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::FutexWait: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result = process::futex_wait(
@@ -2233,7 +2265,13 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FutexWake: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
+                return Result::Continue;
+            }
+            uint64_t address = syscall::argument(frame, 0);
+            if ((address & 3u) != 0 || !vm::is_user_range(address, sizeof(uint32_t))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(
+                    (address & 3u) != 0 ? -NEUTRINO_EINVAL : -NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             syscall::result_register(frame) = process::futex_wake(
@@ -2245,7 +2283,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::FutexWaitTimed: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result = process::futex_wait_timed(
@@ -2271,7 +2309,7 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) =
                 proc != nullptr && process::set_thread_tls(*proc, syscall::argument(frame, 0))
                     ? 0
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::ThreadGetTls: {
@@ -2289,7 +2327,7 @@ Result handle_syscall(SyscallFrame& frame) {
                      *proc,
                      capabilities::CapabilityKind::ProcessControl,
                      frame))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(target == nullptr ? -NEUTRINO_ESRCH : -NEUTRINO_EACCES);
                 return Result::Continue;
             }
             process::ProcessEvent event{
@@ -2300,13 +2338,13 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) =
                 process::send_event(*proc, target->tid, event)
                     ? 0
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EAGAIN);
             return Result::Continue;
         }
         case SystemCall::ProcessEventReceive: {
             process::Task* proc = process::current();
             if (proc == nullptr || syscall::argument(frame, 0) == 0) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             process::ProcessEvent event{};
@@ -2319,7 +2357,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                   syscall::argument(frame, 0),
                                   &event,
                                   sizeof(event))) {
-                result = -1;
+                result = -NEUTRINO_EFAULT;
             }
             syscall::result_register(frame) = static_cast<uint64_t>(result);
             return result == 1 ? Result::Reschedule : Result::Continue;
@@ -2340,7 +2378,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     target->tid,
                     action,
                     static_cast<uint16_t>(syscall::argument(frame, 2)))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             syscall::result_register(frame) = 0;
@@ -2352,7 +2390,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::ProcessWaitChild: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             int64_t result = process::wait_child(
@@ -2379,7 +2417,7 @@ Result handle_syscall(SyscallFrame& frame) {
                      *proc,
                      capabilities::CapabilityKind::ProcessControl,
                      frame))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(target == nullptr ? -NEUTRINO_ESRCH : -NEUTRINO_EACCES);
                 return Result::Continue;
             }
             syscall::result_register(frame) = process::set_process_group(
@@ -2387,7 +2425,7 @@ Result handle_syscall(SyscallFrame& frame) {
                             target->tid,
                             static_cast<uint32_t>(syscall::argument(frame, 1)))
                             ? 0
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EPERM);
             return Result::Continue;
         }
         case SystemCall::ProcessGetGroup:
@@ -2405,7 +2443,7 @@ Result handle_syscall(SyscallFrame& frame) {
                      *proc,
                      capabilities::CapabilityKind::ProcessInspect,
                      frame))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(target == nullptr ? -NEUTRINO_ESRCH : -NEUTRINO_EACCES);
                 return Result::Continue;
             }
             syscall::result_register(frame) =
@@ -2419,7 +2457,7 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) =
                 proc != nullptr && process::create_session(*proc)
                     ? static_cast<uint64_t>(proc->pid)
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EPERM);
             return Result::Continue;
         }
         case SystemCall::ProcessSetForeground: {
@@ -2430,7 +2468,7 @@ Result handle_syscall(SyscallFrame& frame) {
                             *proc,
                             static_cast<uint32_t>(syscall::argument(frame, 0)))
                     ? 0
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EPERM);
             return Result::Continue;
         }
         case SystemCall::ProcessGetForeground: {
@@ -2438,7 +2476,7 @@ Result handle_syscall(SyscallFrame& frame) {
             syscall::result_register(frame) =
                 proc != nullptr
                     ? process::foreground_group(*proc)
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::ProcessSetLimits:
@@ -2461,7 +2499,8 @@ Result handle_syscall(SyscallFrame& frame) {
             if (proc == nullptr || target == nullptr || syscall::argument(frame, 1) == 0 ||
                 (external &&
                  !require_capability(*proc, permission, frame))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(target == nullptr ? -NEUTRINO_ESRCH :
+                    syscall::argument(frame, 1) == 0 ? -NEUTRINO_EFAULT : -NEUTRINO_EACCES);
                 return Result::Continue;
             }
             if (operation == SystemCall::ProcessSetLimits) {
@@ -2470,8 +2509,11 @@ Result handle_syscall(SyscallFrame& frame) {
                 if (!vm::copy_from_user(proc->address_space,
                                         &requested,
                                         syscall::argument(frame, 1),
-                                        sizeof(requested)) ||
-                    !process::get_limits(*target, current) ||
+                                        sizeof(requested))) {
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
+                    return Result::Continue;
+                }
+                if (!process::get_limits(*target, current) ||
                     (!external &&
                      (requested.max_threads > current.max_threads ||
                       requested.max_descriptors >
@@ -2485,7 +2527,7 @@ Result handle_syscall(SyscallFrame& frame) {
                       requested.max_cpu_ticks >
                           current.max_cpu_ticks)) ||
                     !process::set_limits(*target, requested)) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 } else {
                     syscall::result_register(frame) = 0;
                 }
@@ -2500,7 +2542,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                              &limits,
                                              sizeof(limits))
                         ? 0
-                        : static_cast<uint64_t>(-1);
+                        : static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             process::ProcessUsage usage{};
@@ -2511,7 +2553,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                          &usage,
                                          sizeof(usage))
                     ? 0
-                    : static_cast<uint64_t>(-1);
+                    : static_cast<uint64_t>(-NEUTRINO_EFAULT);
             return Result::Continue;
         }
         case SystemCall::ProcessTrace: {
@@ -2521,7 +2563,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::ProcessTrace,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             uint32_t target = static_cast<uint32_t>(syscall::argument(frame, 0));
@@ -2552,7 +2594,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 default:
                     break;
             }
-            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = ok ? 0 : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::ChangeSlot: {
@@ -2562,14 +2604,14 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::GraphicalSession,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             uint32_t slot = static_cast<uint32_t>(syscall::argument(frame, 0));
             syscall::result_register(frame) = descriptor::framebuffer_activate_for_process(*proc,
                                                                       slot)
                             ? 0
-                            : static_cast<uint64_t>(-1);
+                            : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             return Result::Continue;
         }
         case SystemCall::PrincipalCreate: {
@@ -2578,18 +2620,19 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             users::User* backing_user = users::from_handle(syscall::argument(frame, 0));
             if (syscall::argument(frame, 0) != 0 && backing_user == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             uint64_t allowed_mask = syscall::argument(frame, 1);
             capabilities::Principal* principal =
                 capabilities::create_principal(backing_user, allowed_mask);
-            syscall::result_register(frame) = capabilities::principal_handle(principal);
+            syscall::result_register(frame) = principal != nullptr ? capabilities::principal_handle(principal)
+                : static_cast<uint64_t>(-NEUTRINO_ENOMEM);
             return Result::Continue;
         }
         case SystemCall::PrincipalSet: {
@@ -2598,13 +2641,13 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             auto* principal =
                 capabilities::principal_acquire_from_handle(syscall::argument(frame, 0));
             if (principal == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             sync::LockGuard resource_guard(proc->resources->lock);
@@ -2620,23 +2663,23 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::CapabilityGrant: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             capabilities::CapabilityKind kind{};
             if (!capabilities::capability_from_value(syscall::argument(frame, 0), kind)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             sync::LockGuard resource_guard(proc->resources->lock);
             if (proc->resources->principal == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             capabilities::CapabilityToken* token =
                 capabilities::issue_token(*proc->resources->principal, kind);
             if (token == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOMEM);
                 return Result::Continue;
             }
             uint64_t handle = 0;
@@ -2645,7 +2688,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                                 token,
                                                 handle)) {
                 capabilities::discard_unreferenced_token(token);
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EMFILE);
                 return Result::Continue;
             }
             syscall::result_register(frame) = handle;
@@ -2654,7 +2697,7 @@ Result handle_syscall(SyscallFrame& frame) {
         case SystemCall::CapabilityPass: {
             process::Task* proc = process::current();
             if (proc == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             process::Task* child = process::find_by_tid(static_cast<uint32_t>(syscall::argument(frame, 0)));
@@ -2665,7 +2708,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 handle_count = kMaxHandles;
             }
             if (child == nullptr || !child->has_context) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ESRCH);
                 return Result::Continue;
             }
             bool own_child = child->resources != nullptr &&
@@ -2675,7 +2718,7 @@ Result handle_syscall(SyscallFrame& frame) {
                     *proc,
                     capabilities::CapabilityKind::ProcessControl,
                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             ResourcePairGuard resource_guard(*proc->resources,
@@ -2686,7 +2729,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                         local_handles,
                                         reinterpret_cast<uint64_t>(user_handles),
                                         handle_count * sizeof(uint64_t))) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                     return Result::Continue;
                 }
                 if (!capabilities::cap_table_copy_handles(
@@ -2696,7 +2739,7 @@ Result handle_syscall(SyscallFrame& frame) {
                         capabilities::kMaxProcessCapabilities,
                         local_handles,
                         handle_count)) {
-                    syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                    syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
                     return Result::Continue;
                 }
             }
@@ -2709,7 +2752,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char name[32];
@@ -2717,12 +2760,13 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       name,
                                       sizeof(name))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             uint64_t caps = syscall::argument(frame, 1);
             users::User* user = users::create(name, caps);
-            syscall::result_register(frame) = users::handle_for(user);
+            syscall::result_register(frame) = user != nullptr ? users::handle_for(user)
+                : static_cast<uint64_t>(-NEUTRINO_EIO);
             return Result::Continue;
         }
         case SystemCall::UserFind: {
@@ -2731,7 +2775,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             char name[32];
@@ -2739,11 +2783,12 @@ Result handle_syscall(SyscallFrame& frame) {
                                       reinterpret_cast<const char*>(syscall::argument(frame, 0)),
                                       name,
                                       sizeof(name))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
                 return Result::Continue;
             }
             users::User* user = users::find(name);
-            syscall::result_register(frame) = users::handle_for(user);
+            syscall::result_register(frame) = user != nullptr ? users::handle_for(user)
+                : static_cast<uint64_t>(-NEUTRINO_ENOENT);
             return Result::Continue;
         }
         case SystemCall::UserBumpGeneration: {
@@ -2752,7 +2797,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             auto* user = users::from_handle(syscall::argument(frame, 0));
@@ -2760,7 +2805,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 users::bump_generation(*user);
                 syscall::result_register(frame) = 0;
             } else {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
             }
             return Result::Continue;
         }
@@ -2770,7 +2815,7 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             auto* user = users::from_handle(syscall::argument(frame, 0));
@@ -2779,19 +2824,14 @@ Result handle_syscall(SyscallFrame& frame) {
             uint32_t iterations = static_cast<uint32_t>(syscall::argument(frame, 3));
             uint8_t salt[16];
             uint8_t hash[32];
-            if (user == nullptr ||
-                !vm::copy_from_user(proc->address_space,
-                                    salt,
-                                    reinterpret_cast<uint64_t>(user_salt),
-                                    sizeof(salt)) ||
-                !vm::copy_from_user(proc->address_space,
-                                    hash,
-                                    reinterpret_cast<uint64_t>(user_hash),
-                                    sizeof(hash)) ||
-                !users::set_password(*user, salt, hash, iterations)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+            if (user == nullptr) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EINVAL);
+            } else if (!vm::copy_from_user(proc->address_space, salt, reinterpret_cast<uint64_t>(user_salt), sizeof(salt)) ||
+                       !vm::copy_from_user(proc->address_space, hash, reinterpret_cast<uint64_t>(user_hash), sizeof(hash))) {
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
             } else {
-                syscall::result_register(frame) = 0;
+                syscall::result_register(frame) = users::set_password(*user, salt, hash, iterations)
+                    ? 0 : static_cast<uint64_t>(-NEUTRINO_EINVAL);
             }
             return Result::Continue;
         }
@@ -2801,18 +2841,18 @@ Result handle_syscall(SyscallFrame& frame) {
                 !require_capability(*proc,
                                     capabilities::CapabilityKind::IdentityManage,
                                     frame)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EACCES);
                 return Result::Continue;
             }
             auto* user = users::from_handle(syscall::argument(frame, 0));
             auto* user_info = reinterpret_cast<syscall::UserInfo*>(syscall::argument(frame, 1));
             if (user == nullptr || user_info == nullptr) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(user_info == nullptr ? -NEUTRINO_EFAULT : -NEUTRINO_EINVAL);
                 return Result::Continue;
             }
             users::UserInfo snapshot{};
             if (!users::snapshot_info(*user, snapshot)) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EIO);
                 return Result::Continue;
             }
             syscall::UserInfo info{};
@@ -2832,7 +2872,7 @@ Result handle_syscall(SyscallFrame& frame) {
                                   reinterpret_cast<uint64_t>(user_info),
                                   &info,
                                   sizeof(info))) {
-                syscall::result_register(frame) = static_cast<uint64_t>(-1);
+                syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_EFAULT);
             } else {
                 syscall::result_register(frame) = 0;
             }
@@ -2842,7 +2882,7 @@ Result handle_syscall(SyscallFrame& frame) {
             log_message(LogLevel::Warn,
                         "Unhandled syscall %llx",
                         syscall::syscall_number(frame));
-            syscall::result_register(frame) = static_cast<uint64_t>(-1);
+            syscall::result_register(frame) = static_cast<uint64_t>(-NEUTRINO_ENOSYS);
             return Result::Continue;
         }
     }

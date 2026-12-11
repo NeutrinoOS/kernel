@@ -227,7 +227,7 @@ void complete_waiter(PipeWaiter* waiter, int64_t result) {
         release_pipe_waiter(waiter);
         return;
     }
-    (void)process::wake_with_result(*waiter->proc, result);
+    (void)process::wake_with_result(*waiter->proc, result == -1 ? -NEUTRINO_EIO : result);
     release_pipe_waiter(waiter);
 }
 
@@ -269,7 +269,7 @@ int64_t pipe_copy_out_to_user(Pipe& pipe,
                               uint64_t user_address,
                               size_t max_bytes) {
     if (user_address == 0 || proc.address_space == 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     size_t copied = 0;
     while (copied < max_bytes && pipe.count > 0) {
@@ -280,7 +280,7 @@ int64_t pipe_copy_out_to_user(Pipe& pipe,
                               user_address + copied,
                               pipe.buffer + pipe.head,
                               chunk)) {
-            return (copied > 0) ? static_cast<int64_t>(copied) : -1;
+            return (copied > 0) ? static_cast<int64_t>(copied) : -NEUTRINO_EFAULT;
         }
         pipe.head = (pipe.head + chunk) % kPipeBufferSize;
         pipe.count -= chunk;
@@ -294,7 +294,7 @@ int64_t pipe_copy_in_from_user(Pipe& pipe,
                                uint64_t user_address,
                                size_t max_bytes) {
     if (user_address == 0 || proc.address_space == 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     size_t copied = 0;
     while (copied < max_bytes && pipe.count < kPipeBufferSize) {
@@ -306,7 +306,7 @@ int64_t pipe_copy_in_from_user(Pipe& pipe,
                                 pipe.buffer + pipe.tail,
                                 user_address + copied,
                                 chunk)) {
-            return (copied > 0) ? static_cast<int64_t>(copied) : -1;
+            return (copied > 0) ? static_cast<int64_t>(copied) : -NEUTRINO_EFAULT;
         }
         pipe.tail = (pipe.tail + chunk) % kPipeBufferSize;
         pipe.count += chunk;
@@ -388,7 +388,7 @@ void wake_write_waiters_locked(Pipe& pipe) {
         if (pipe.reader_count == 0) {
             pipe.write_waiters = waiter->next;
             waiter->next = nullptr;
-            complete_waiter(waiter, -1);
+            complete_waiter(waiter, -NEUTRINO_EPIPE);
             continue;
         }
         if (pipe.count >= kPipeBufferSize) {
@@ -517,7 +517,7 @@ int64_t pipe_write(process::Task& proc,
 
     if (pipe->reader_count == 0) {
         unlock_pipe(*pipe, irq_flags);
-        return -1;
+        return -NEUTRINO_EPIPE;
     }
 
     if (pipe->count < kPipeBufferSize) {

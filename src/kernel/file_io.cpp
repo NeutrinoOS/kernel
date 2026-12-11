@@ -1,4 +1,5 @@
 #include "file_io.hpp"
+#include <neutrino/error.h>
 
 #include <limits.h>
 #include <stddef.h>
@@ -92,7 +93,7 @@ int32_t allocate_file_handle(process::Task& proc) {
             return static_cast<int32_t>(i);
         }
     }
-    return -1;
+    return -NEUTRINO_EMFILE;
 }
 
 int32_t allocate_directory_handle(process::Task& proc) {
@@ -113,7 +114,7 @@ int32_t allocate_directory_handle(process::Task& proc) {
             return static_cast<int32_t>(i);
         }
     }
-    return -1;
+    return -NEUTRINO_EMFILE;
 }
 
 void release_file_reservation(process::Task& proc, size_t slot) {
@@ -136,48 +137,42 @@ void publish_directory_handle(process::Task& proc, size_t slot) {
     __atomic_store_n(&handle.in_use, true, __ATOMIC_RELEASE);
 }
 
-bool copy_path(process::Task& proc,
-               const char* user_path,
-               char (&out)[path_util::kMaxPathLength]) {
-    if (user_path == nullptr) {
-        return false;
-    }
-
+int32_t copy_path(process::Task& proc,
+                  const char* user_path,
+                  char (&out)[path_util::kMaxPathLength]) {
     char temp[path_util::kMaxPathLength];
-    if (!vm::copy_user_string(proc.address_space,
-                              user_path,
-                              temp,
-                              sizeof(temp)) ||
-        temp[0] == '\0') {
-        return false;
+    for (size_t i = 0; i < sizeof(temp); ++i) {
+        if (!vm::copy_from_user(proc.address_space, &temp[i],
+                                reinterpret_cast<uint64_t>(user_path) + i, 1)) {
+            return -NEUTRINO_EFAULT;
+        }
+        if (temp[i] != '\0') continue;
+        if (i == 0) return -NEUTRINO_ENOENT;
+        char cwd[sizeof(proc.resources->cwd)];
+        {
+            sync::LockGuard guard(proc.resources->lock);
+            string_util::copy(cwd, sizeof(cwd), proc.resources->cwd);
+        }
+        return path_util::build_absolute_path(cwd, temp, out)
+                   ? 0 : -NEUTRINO_ENAMETOOLONG;
     }
-    char cwd[sizeof(proc.resources->cwd)];
-    {
-        sync::LockGuard guard(proc.resources->lock);
-        string_util::copy(cwd, sizeof(cwd), proc.resources->cwd);
-    }
-    return path_util::build_absolute_path(cwd, temp, out);
+    return -NEUTRINO_ENAMETOOLONG;
 }
 
-bool build_child_path(process::Task& proc,
-                      const char* base,
-                      const char* name,
-                      char (&out)[path_util::kMaxPathLength]) {
-    if (base == nullptr || name == nullptr) {
-        return false;
-    }
+int32_t build_child_path(process::Task& proc,
+                         const char* base, const char* name,
+                         char (&out)[path_util::kMaxPathLength]) {
     char local_name[path_util::kMaxPathLength];
-    if (!vm::copy_user_string(proc.address_space,
-                              name,
-                              local_name,
-                              sizeof(local_name)) ||
-        local_name[0] == '\0') {
-        return false;
+    for (size_t i = 0; i < sizeof(local_name); ++i) {
+        if (!vm::copy_from_user(proc.address_space, &local_name[i],
+                                reinterpret_cast<uint64_t>(name) + i, 1)) return -NEUTRINO_EFAULT;
+        if (local_name[i] != '\0') continue;
+        if (i == 0) return -NEUTRINO_ENOENT;
+        if (string_util::contains(local_name, '/')) return -NEUTRINO_EINVAL;
+        return path_util::build_absolute_path(base, local_name, out)
+                   ? 0 : -NEUTRINO_ENAMETOOLONG;
     }
-    if (string_util::contains(local_name, '/')) {
-        return false;
-    }
-    return path_util::build_absolute_path(base, local_name, out);
+    return -NEUTRINO_ENAMETOOLONG;
 }
 
 vfs::AclValue permission_value(const vfs::AclEntry& entry,
@@ -350,18 +345,17 @@ static int32_t open_file_impl(process::Task& proc,
         (flags & (OpenRead | OpenWrite)) == 0 ||
         ((flags & OpenExclusive) != 0 && (flags & OpenCreate) == 0) ||
         ((flags & OpenAppend) != 0 && (flags & OpenWrite) == 0)) {
-        return -1;
+        return -NEUTRINO_EINVAL;
     }
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -1;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     int32_t slot = allocate_file_handle(proc);
     if (slot < 0) {
         log_message(LogLevel::Warn,
                     "FileIO: no free file handles for process %u",
                     static_cast<unsigned int>(proc.pid));
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     vfs::FileHandle vfs_handle{};
@@ -369,7 +363,7 @@ static int32_t open_file_impl(process::Task& proc,
     PrincipalSnapshot principal(proc);
     if (!principal.valid()) {
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EACCES;
     }
     bool check_acl = acl_check_required(principal.get());
     bool opened = false;
@@ -395,13 +389,23 @@ static int32_t open_file_impl(process::Task& proc,
         (void)vfs::remove_file(local_path);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EIO;
     }
     if (!opened) {
         vfs::close_file(vfs_handle);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        vfs::FileHandle existing{};
+        if ((flags & OpenExclusive) != 0 && vfs::open_file(local_path, existing)) {
+            vfs::close_file(existing);
+            return -NEUTRINO_EEXIST;
+        }
+        vfs::DirectoryHandle directory{};
+        if (vfs::open_directory(local_path, directory)) {
+            vfs::close_directory(directory);
+            return -NEUTRINO_EISDIR;
+        }
+        return (flags & OpenCreate) != 0 ? -NEUTRINO_EIO : -NEUTRINO_ENOENT;
     }
     AclDecision decision = check_acl
                                ? acl_snapshot_decision(principal.get(), acl)
@@ -411,7 +415,7 @@ static int32_t open_file_impl(process::Task& proc,
         vfs::close_file(vfs_handle);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     process::FileHandle& handle = proc.resources->file_handles[static_cast<size_t>(slot)];
@@ -429,13 +433,12 @@ static int32_t open_file_impl(process::Task& proc,
 
 int32_t create_file(process::Task& proc, const char* path) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -1;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     char parent[path_util::kMaxPathLength];
     if (!parent_path(local_path, parent) ||
         !acl_allows(proc, parent, vfs::AclPermission::Write)) {
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     int32_t slot = allocate_file_handle(proc);
@@ -443,21 +446,21 @@ int32_t create_file(process::Task& proc, const char* path) {
         log_message(LogLevel::Warn,
                     "FileIO: no free file handles for process %u",
                     static_cast<unsigned int>(proc.pid));
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     vfs::FileHandle vfs_handle{};
     if (!vfs::create_file(local_path, vfs_handle)) {
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EIO;
     }
     if (!initialize_created_acl(proc, local_path)) {
         vfs::close_file(vfs_handle);
         (void)vfs::remove_file(local_path);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EIO;
     }
 
     process::FileHandle& handle = proc.resources->file_handles[static_cast<size_t>(slot)];
@@ -491,27 +494,27 @@ bool close_file(process::Task& proc, uint32_t handle) {
     return true;
 }
 
-bool sync_file(process::Task& proc, uint32_t handle) {
+int32_t sync_file(process::Task& proc, uint32_t handle) {
     if (handle >= process::kMaxFileHandles) {
-        return false;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr) {
-        return false;
+        return -NEUTRINO_EBADF;
     }
-    return fs::block_cache::flush_all();
+    return fs::block_cache::flush_all() ? 0 : -NEUTRINO_EIO;
 }
 
 int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                   uint64_t length) {
     if (handle >= process::kMaxFileHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr || !entry->can_read) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (length == 0) {
         return 0;
@@ -520,8 +523,9 @@ int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
         (length > static_cast<uint64_t>(SIZE_MAX))
             ? static_cast<size_t>(SIZE_MAX)
             : static_cast<size_t>(length);
-    if (user_addr == 0) {
-        return -1;
+    if (!vm::validate_user_buffer(proc.address_space, user_addr,
+                                  static_cast<size_t>(length), true)) {
+        return -NEUTRINO_EFAULT;
     }
 
     size_t total_read = 0;
@@ -539,7 +543,8 @@ int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                             chunk,
                             out_size)) {
             unlock_file_io_bounce();
-            return total_read == 0 ? -1 : static_cast<int64_t>(total_read);
+            entry->position += total_read;
+            return total_read == 0 ? -NEUTRINO_EIO : static_cast<int64_t>(total_read);
         }
         if (out_size == 0) {
             unlock_file_io_bounce();
@@ -550,7 +555,8 @@ int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                               g_file_io_bounce,
                               out_size)) {
             unlock_file_io_bounce();
-            return total_read == 0 ? -1 : static_cast<int64_t>(total_read);
+            entry->position += total_read;
+            return total_read == 0 ? -NEUTRINO_EFAULT : static_cast<int64_t>(total_read);
         }
         unlock_file_io_bounce();
         total_read += out_size;
@@ -566,13 +572,16 @@ int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
 int64_t read_file_at(process::Task& proc, uint32_t handle,
                      uint64_t user_addr, uint64_t length, uint64_t offset) {
     if (handle >= process::kMaxFileHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
-    if (entry == nullptr || !entry->can_read ||
-        (length != 0 && user_addr == 0)) {
-        return -1;
+    if (entry == nullptr || !entry->can_read) {
+        return -NEUTRINO_EBADF;
+    }
+    if (!vm::validate_user_buffer(proc.address_space, user_addr,
+                                  static_cast<size_t>(length), true)) {
+        return -NEUTRINO_EFAULT;
     }
     size_t requested = length > static_cast<uint64_t>(SIZE_MAX)
                            ? static_cast<size_t>(SIZE_MAX)
@@ -580,7 +589,7 @@ int64_t read_file_at(process::Task& proc, uint32_t handle,
     size_t total_read = 0;
     while (total_read < requested) {
         if (offset > UINT64_MAX - total_read) {
-            return total_read == 0 ? -1 : static_cast<int64_t>(total_read);
+            return total_read == 0 ? -NEUTRINO_EIO : static_cast<int64_t>(total_read);
         }
         size_t chunk = requested - total_read;
         if (chunk > kFileIoBounceSize) {
@@ -588,18 +597,14 @@ int64_t read_file_at(process::Task& proc, uint32_t handle,
         }
         size_t out_size = 0;
         lock_file_io_bounce();
-        bool ok = vfs::read_file(entry->handle,
-                                 offset + total_read,
-                                 g_file_io_bounce,
-                                 chunk,
-                                 out_size) &&
-                  vm::copy_to_user(proc.address_space,
-                                   user_addr + total_read,
-                                   g_file_io_bounce,
-                                   out_size);
+        bool read_ok = vfs::read_file(entry->handle, offset + total_read,
+                                      g_file_io_bounce, chunk, out_size);
+        bool copy_ok = read_ok && vm::copy_to_user(proc.address_space,
+                               user_addr + total_read, g_file_io_bounce, out_size);
         unlock_file_io_bounce();
-        if (!ok) {
-            return total_read == 0 ? -1 : static_cast<int64_t>(total_read);
+        if (!copy_ok) {
+            return total_read != 0 ? static_cast<int64_t>(total_read)
+                                  : (read_ok ? -NEUTRINO_EFAULT : -NEUTRINO_EIO);
         }
         total_read += out_size;
         if (out_size < chunk) {
@@ -612,15 +617,15 @@ int64_t read_file_at(process::Task& proc, uint32_t handle,
 int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                    uint64_t length) {
     if (handle >= process::kMaxFileHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (!entry->can_write) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (length == 0) {
         return 0;
@@ -630,8 +635,9 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
         (length > static_cast<uint64_t>(SIZE_MAX))
             ? static_cast<size_t>(SIZE_MAX)
             : static_cast<size_t>(length);
-    if (user_addr == 0) {
-        return -1;
+    if (!vm::validate_user_buffer(proc.address_space, user_addr,
+                                  static_cast<size_t>(length), false)) {
+        return -NEUTRINO_EFAULT;
     }
 
     if (entry->append) {
@@ -650,7 +656,8 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                                 user_addr + total_written,
                                 chunk)) {
             unlock_file_io_bounce();
-            return total_written == 0 ? -1 : static_cast<int64_t>(total_written);
+            entry->position += total_written;
+            return total_written == 0 ? -NEUTRINO_EFAULT : static_cast<int64_t>(total_written);
         }
 
         size_t out_size = 0;
@@ -660,7 +667,8 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                              chunk,
                              out_size)) {
             unlock_file_io_bounce();
-            return total_written == 0 ? -1 : static_cast<int64_t>(total_written);
+            entry->position += total_written;
+            return total_written == 0 ? -NEUTRINO_EIO : static_cast<int64_t>(total_written);
         }
         if (out_size == 0) {
             unlock_file_io_bounce();
@@ -679,13 +687,12 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
 
 int64_t seek_file(process::Task& proc, uint32_t handle,
                   int64_t offset, uint32_t whence) {
-    if (handle >= process::kMaxFileHandles || whence > 2) {
-        return -1;
-    }
+    if (handle >= process::kMaxFileHandles) return -NEUTRINO_EBADF;
+    if (whence > 2) return -NEUTRINO_EINVAL;
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     uint64_t base = whence == 0 ? 0 :
                     whence == 1 ? entry->position : entry->handle.size;
@@ -693,13 +700,13 @@ int64_t seek_file(process::Task& proc, uint32_t handle,
     if (offset < 0) {
         uint64_t magnitude = static_cast<uint64_t>(-(offset + 1)) + 1;
         if (magnitude > base) {
-            return -1;
+            return -NEUTRINO_EINVAL;
         }
         new_position = base - magnitude;
     } else {
         uint64_t positive = static_cast<uint64_t>(offset);
         if (positive > UINT64_MAX - base || base + positive > INT64_MAX) {
-            return -1;
+            return -NEUTRINO_EOVERFLOW;
         }
         new_position = base + positive;
     }
@@ -707,87 +714,89 @@ int64_t seek_file(process::Task& proc, uint32_t handle,
     return static_cast<int64_t>(new_position);
 }
 
-bool stat_file(process::Task& proc, uint32_t handle, Metadata& metadata) {
+int32_t stat_file(process::Task& proc, uint32_t handle, Metadata& metadata) {
     if (handle >= process::kMaxFileHandles) {
-        return false;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr) {
-        return false;
+        return -NEUTRINO_EBADF;
     }
     metadata = {};
     metadata.size = entry->handle.size;
-    return true;
+    return 0;
 }
 
-bool stat_path(process::Task& proc, const char* path, Metadata& metadata) {
+int32_t stat_path(process::Task& proc, const char* path, Metadata& metadata) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return false;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     if (!acl_allows(proc, local_path, vfs::AclPermission::Read)) {
-        return false;
+        return -NEUTRINO_EACCES;
     }
     vfs::FileHandle file{};
     if (vfs::open_file(local_path, file)) {
         metadata = {};
         metadata.size = file.size;
         vfs::close_file(file);
-        return true;
+        return 0;
     }
     vfs::DirectoryHandle directory{};
     if (!vfs::open_directory(local_path, directory)) {
-        return false;
+        return -NEUTRINO_ENOENT;
     }
     metadata = {};
     metadata.flags = MetadataDirectory;
     vfs::close_directory(directory);
-    return true;
+    return 0;
 }
 
-uint64_t map_file_private(process::Task& proc,
+int64_t map_file_private(process::Task& proc,
                           uint32_t handle,
                           uint64_t file_offset,
                           size_t length,
                           uint64_t flags) {
     if (handle >= process::kMaxFileHandles) {
-        return 0;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->file_locks[handle]);
     process::FileHandle* entry = get_file_handle(proc, handle);
     if (entry == nullptr || entry->path[0] == '\0') {
-        return 0;
+        return -NEUTRINO_EBADF;
     }
-    return vm::map_file_private(proc.address_space,
+    if (!entry->can_read) return -NEUTRINO_EACCES;
+    if (length == 0 || (file_offset & 4095u) != 0 || file_offset >= entry->handle.size)
+        return -NEUTRINO_EINVAL;
+    uint64_t address = vm::map_file_private(proc.address_space,
                                 entry->path,
                                 entry->handle,
                                 file_offset,
                                 length,
                                 flags);
+    return address != 0 ? static_cast<int64_t>(address) : -NEUTRINO_ENOMEM;
 }
 
 int32_t open_directory(process::Task& proc, const char* path) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -1;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     vfs::DirectoryHandle vfs_handle{};
     vfs::AclSnapshot acl{};
     PrincipalSnapshot principal(proc);
     if (!principal.valid()) {
-        return -1;
+        return -NEUTRINO_EACCES;
     }
     bool check_acl = acl_check_required(principal.get());
     if (!vfs::open_directory(local_path,
                              vfs_handle,
                              check_acl ? &acl : nullptr)) {
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_ENOENT;
     }
     if (check_acl && !acl_snapshot_decision(principal.get(), acl).read) {
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     int32_t slot = allocate_directory_handle(proc);
@@ -796,7 +805,7 @@ int32_t open_directory(process::Task& proc, const char* path) {
                     "FileIO: no free directory handles for process %u",
                     static_cast<unsigned int>(proc.pid));
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     process::DirectoryHandle& handle =
@@ -814,7 +823,7 @@ int32_t open_directory_root(process::Task& proc) {
 
     vfs::DirectoryHandle vfs_handle{};
     if (!vfs::open_directory(local_path, vfs_handle)) {
-        return -1;
+        return -NEUTRINO_ENOENT;
     }
 
     int32_t slot = allocate_directory_handle(proc);
@@ -823,7 +832,7 @@ int32_t open_directory_root(process::Task& proc) {
                     "FileIO: no free directory handles for process %u",
                     static_cast<unsigned int>(proc.pid));
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     process::DirectoryHandle& handle =
@@ -838,7 +847,7 @@ int32_t open_directory_at(process::Task& proc,
                           uint32_t dir_handle,
                           const char* name) {
     if (dir_handle >= process::kMaxDirectoryHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     char base_path[path_util::kMaxPathLength];
     {
@@ -847,30 +856,29 @@ int32_t open_directory_at(process::Task& proc,
         process::DirectoryHandle* parent =
             get_directory_handle(proc, dir_handle);
         if (parent == nullptr) {
-            return -1;
+            return -NEUTRINO_EBADF;
         }
         string_util::copy(base_path, sizeof(base_path), parent->path);
     }
     char local_path[path_util::kMaxPathLength];
-    if (!build_child_path(proc, base_path, name, local_path)) {
-        return -1;
-    }
+    int32_t path_error = build_child_path(proc, base_path, name, local_path);
+    if (path_error < 0) return path_error;
     vfs::DirectoryHandle vfs_handle{};
     vfs::AclSnapshot acl{};
     PrincipalSnapshot principal(proc);
     if (!principal.valid()) {
-        return -1;
+        return -NEUTRINO_EACCES;
     }
     bool check_acl = acl_check_required(principal.get());
     if (!vfs::open_directory(local_path,
                              vfs_handle,
                              check_acl ? &acl : nullptr)) {
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_ENOENT;
     }
     if (check_acl && !acl_snapshot_decision(principal.get(), acl).read) {
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     int32_t slot = allocate_directory_handle(proc);
@@ -879,7 +887,7 @@ int32_t open_directory_at(process::Task& proc,
                     "FileIO: no free directory handles for process %u",
                     static_cast<unsigned int>(proc.pid));
         vfs::close_directory(vfs_handle);
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     process::DirectoryHandle& handle =
@@ -890,22 +898,19 @@ int32_t open_directory_at(process::Task& proc,
     return slot;
 }
 
-bool create_directory(process::Task& proc, const char* path) {
+int32_t create_directory(process::Task& proc, const char* path) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return false;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     char parent[path_util::kMaxPathLength];
-    if (!parent_path(local_path, parent) ||
-        !acl_allows(proc, parent, vfs::AclPermission::Write) ||
-        !vfs::create_directory(local_path)) {
-        return false;
-    }
+    if (!parent_path(local_path, parent)) return -NEUTRINO_EINVAL;
+    if (!acl_allows(proc, parent, vfs::AclPermission::Write)) return -NEUTRINO_EACCES;
+    if (!vfs::create_directory(local_path)) return -NEUTRINO_EIO;
     if (!initialize_created_acl(proc, local_path)) {
         (void)vfs::remove_directory(local_path);
-        return false;
+        return -NEUTRINO_EIO;
     }
-    return true;
+    return 0;
 }
 
 bool remove_file(process::Task& proc, const char* path) {
@@ -914,39 +919,29 @@ bool remove_file(process::Task& proc, const char* path) {
 
 namespace {
 
-constexpr int32_t kErrIo = 5;
-constexpr int32_t kErrAccess = 13;
-constexpr int32_t kErrBusy = 16;
-constexpr int32_t kErrNotDirectory = 20;
-constexpr int32_t kErrIsDirectory = 21;
-constexpr int32_t kErrInvalid = 22;
-constexpr int32_t kErrNotFound = 2;
-constexpr int32_t kErrNotEmpty = 39;
-
 int32_t removal_error(vfs::RemoveResult result) {
     switch (result) {
         case vfs::RemoveResult::Success: return 0;
-        case vfs::RemoveResult::InvalidPath: return -kErrInvalid;
-        case vfs::RemoveResult::NotFound: return -kErrNotFound;
-        case vfs::RemoveResult::IsDirectory: return -kErrIsDirectory;
-        case vfs::RemoveResult::NotDirectory: return -kErrNotDirectory;
-        case vfs::RemoveResult::NotEmpty: return -kErrNotEmpty;
-        case vfs::RemoveResult::Busy: return -kErrBusy;
-        case vfs::RemoveResult::PermissionDenied: return -kErrAccess;
-        case vfs::RemoveResult::IoError: return -kErrIo;
+        case vfs::RemoveResult::InvalidPath: return -NEUTRINO_EINVAL;
+        case vfs::RemoveResult::NotFound: return -NEUTRINO_ENOENT;
+        case vfs::RemoveResult::IsDirectory: return -NEUTRINO_EISDIR;
+        case vfs::RemoveResult::NotDirectory: return -NEUTRINO_ENOTDIR;
+        case vfs::RemoveResult::NotEmpty: return -NEUTRINO_ENOTEMPTY;
+        case vfs::RemoveResult::Busy: return -NEUTRINO_EBUSY;
+        case vfs::RemoveResult::PermissionDenied: return -NEUTRINO_EACCES;
+        case vfs::RemoveResult::IoError: return -NEUTRINO_EIO;
     }
-    return -kErrIo;
+    return -NEUTRINO_EIO;
 }
 
 }  // namespace
 
 int32_t remove_file_with_error(process::Task& proc, const char* path) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -kErrInvalid;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     if (!acl_allows(proc, local_path, vfs::AclPermission::Delete)) {
-        return -kErrAccess;
+        return -NEUTRINO_EACCES;
     }
     return removal_error(vfs::remove_file_with_result(local_path));
 }
@@ -957,11 +952,10 @@ bool remove_directory(process::Task& proc, const char* path) {
 
 int32_t remove_directory_with_error(process::Task& proc, const char* path) {
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -kErrInvalid;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     if (!acl_allows(proc, local_path, vfs::AclPermission::Delete)) {
-        return -kErrAccess;
+        return -NEUTRINO_EACCES;
     }
     return removal_error(vfs::remove_directory_with_result(local_path));
 }
@@ -970,7 +964,7 @@ int32_t open_file_at(process::Task& proc,
                      uint32_t dir_handle,
                      const char* name) {
     if (dir_handle >= process::kMaxDirectoryHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     char base_path[path_util::kMaxPathLength];
     {
@@ -979,20 +973,19 @@ int32_t open_file_at(process::Task& proc,
         process::DirectoryHandle* parent =
             get_directory_handle(proc, dir_handle);
         if (parent == nullptr) {
-            return -1;
+            return -NEUTRINO_EBADF;
         }
         string_util::copy(base_path, sizeof(base_path), parent->path);
     }
     char local_path[path_util::kMaxPathLength];
-    if (!build_child_path(proc, base_path, name, local_path)) {
-        return -1;
-    }
+    int32_t path_error = build_child_path(proc, base_path, name, local_path);
+    if (path_error < 0) return path_error;
     int32_t slot = allocate_file_handle(proc);
     if (slot < 0) {
         log_message(LogLevel::Warn,
                     "FileIO: no free file handles for process %u",
                     static_cast<unsigned int>(proc.pid));
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     vfs::FileHandle vfs_handle{};
@@ -1000,7 +993,7 @@ int32_t open_file_at(process::Task& proc,
     PrincipalSnapshot principal(proc);
     if (!principal.valid()) {
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EACCES;
     }
     bool check_acl = acl_check_required(principal.get());
     if (!vfs::open_file(local_path,
@@ -1009,7 +1002,7 @@ int32_t open_file_at(process::Task& proc,
         vfs::close_file(vfs_handle);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_ENOENT;
     }
     AclDecision decision = check_acl
                                ? acl_snapshot_decision(principal.get(), acl)
@@ -1018,7 +1011,7 @@ int32_t open_file_at(process::Task& proc,
         vfs::close_file(vfs_handle);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     process::FileHandle& handle = proc.resources->file_handles[static_cast<size_t>(slot)];
@@ -1036,7 +1029,7 @@ int32_t create_file_at(process::Task& proc,
                        uint32_t dir_handle,
                        const char* name) {
     if (dir_handle >= process::kMaxDirectoryHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     char base_path[path_util::kMaxPathLength];
     {
@@ -1045,20 +1038,19 @@ int32_t create_file_at(process::Task& proc,
         process::DirectoryHandle* parent =
             get_directory_handle(proc, dir_handle);
         if (parent == nullptr) {
-            return -1;
+            return -NEUTRINO_EBADF;
         }
         string_util::copy(base_path, sizeof(base_path), parent->path);
     }
     char local_path[path_util::kMaxPathLength];
-    if (!build_child_path(proc, base_path, name, local_path)) {
-        return -1;
-    }
+    int32_t path_error = build_child_path(proc, base_path, name, local_path);
+    if (path_error < 0) return path_error;
     char parent_path_buffer[path_util::kMaxPathLength];
     if (!parent_path(local_path, parent_path_buffer) ||
         !acl_allows(proc,
                     parent_path_buffer,
                     vfs::AclPermission::Write)) {
-        return -1;
+        return -NEUTRINO_EACCES;
     }
 
     int32_t slot = allocate_file_handle(proc);
@@ -1066,21 +1058,21 @@ int32_t create_file_at(process::Task& proc,
         log_message(LogLevel::Warn,
                     "FileIO: no free file handles for process %u",
                     static_cast<unsigned int>(proc.pid));
-        return -1;
+        return -NEUTRINO_EMFILE;
     }
 
     vfs::FileHandle vfs_handle{};
     if (!vfs::create_file(local_path, vfs_handle)) {
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EIO;
     }
     if (!initialize_created_acl(proc, local_path)) {
         vfs::close_file(vfs_handle);
         (void)vfs::remove_file(local_path);
         proc.resources->file_handles[static_cast<size_t>(slot)].handle = {};
         release_file_reservation(proc, static_cast<size_t>(slot));
-        return -1;
+        return -NEUTRINO_EIO;
     }
 
     process::FileHandle& handle = proc.resources->file_handles[static_cast<size_t>(slot)];
@@ -1113,21 +1105,24 @@ bool close_directory(process::Task& proc, uint32_t handle) {
 int64_t read_directory(process::Task& proc, uint32_t handle,
                        uint64_t user_addr) {
     if (handle >= process::kMaxDirectoryHandles) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     sync::LockGuard guard(proc.resources->directory_locks[handle]);
     process::DirectoryHandle* entry = get_directory_handle(proc, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
 
+    if (!vm::validate_user_buffer(proc.address_space, user_addr, sizeof(vfs::DirEntry), true)) {
+        return -NEUTRINO_EFAULT;
+    }
     vfs::DirEntry result{};
     if (!vfs::read_directory(entry->handle, result)) {
         return 0;
     }
 
     if (!vm::copy_to_user(proc.address_space, user_addr, &result, sizeof(vfs::DirEntry))) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     return 1;
 }
@@ -1138,45 +1133,43 @@ int64_t get_acl(process::Task& proc,
                 uint64_t max_entries) {
     if (max_entries == 0 || max_entries > vfs::kMaxAclEntries ||
         user_entries == 0) {
-        return -1;
+        return -NEUTRINO_EINVAL;
     }
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return -1;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     if (!acl_allows(proc, local_path, vfs::AclPermission::Read)) {
-        return -1;
+        return -NEUTRINO_EACCES;
     }
     vfs::AclEntry entries[vfs::kMaxAclEntries]{};
     size_t count = 0;
     if (!vfs::get_acl(local_path,
                       entries,
                       static_cast<size_t>(max_entries),
-                      count) ||
-        !vm::copy_to_user(proc.address_space,
+                      count)) return -NEUTRINO_EIO;
+    if (!vm::copy_to_user(proc.address_space,
                           user_entries,
                           entries,
                           count * sizeof(vfs::AclEntry))) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     return static_cast<int64_t>(count);
 }
 
-bool set_acl(process::Task& proc,
+int32_t set_acl(process::Task& proc,
              const char* path,
              uint64_t user_entries,
              uint64_t entry_count) {
     if (entry_count > vfs::kMaxAclEntries ||
         (entry_count != 0 && user_entries == 0)) {
-        return false;
+        return -NEUTRINO_EINVAL;
     }
     char local_path[path_util::kMaxPathLength];
-    if (!copy_path(proc, path, local_path)) {
-        return false;
-    }
+    int32_t path_error = copy_path(proc, path, local_path);
+    if (path_error < 0) return path_error;
     PrincipalSnapshot principal(proc);
     if (!principal.valid()) {
-        return false;
+        return -NEUTRINO_EIO;
     }
     bool override_acl = !acl_check_required(principal.get());
     AclDecision caller_permissions{};
@@ -1187,7 +1180,7 @@ bool set_acl(process::Task& proc,
                           current_entries,
                           vfs::kMaxAclEntries,
                           current_count)) {
-            return false;
+            return -NEUTRINO_EIO;
         }
         vfs::AclSnapshot current{};
         current.supported = vfs::acl_supported(local_path);
@@ -1197,7 +1190,7 @@ bool set_acl(process::Task& proc,
         }
         caller_permissions = acl_snapshot_decision(principal.get(), current);
         if (!caller_permissions.edit || entry_count == 0) {
-            return false;
+            return -NEUTRINO_EACCES;
         }
     }
     vfs::AclEntry entries[vfs::kMaxAclEntries]{};
@@ -1207,7 +1200,7 @@ bool set_acl(process::Task& proc,
                             user_entries,
                             static_cast<size_t>(entry_count) *
                                 sizeof(vfs::AclEntry))) {
-        return false;
+        return -NEUTRINO_EFAULT;
     }
     if (!override_acl) {
         for (size_t i = 0; i < entry_count; ++i) {
@@ -1219,13 +1212,12 @@ bool set_acl(process::Task& proc,
                 (entry.delete_permission == vfs::AclValue::Allow &&
                  !caller_permissions.delete_permission) ||
                 entry.edit == vfs::AclValue::Allow) {
-                return false;
+                return -NEUTRINO_EACCES;
             }
         }
     }
-    return vfs::set_acl(local_path,
-                        entries,
-                        static_cast<size_t>(entry_count));
+    return vfs::set_acl(local_path, entries, static_cast<size_t>(entry_count))
+               ? 0 : -NEUTRINO_EIO;
 }
 
 }  // namespace file_io

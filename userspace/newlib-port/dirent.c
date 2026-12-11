@@ -26,7 +26,7 @@ DIR* opendir(const char* path) {
 
     long handle = open_directory(path);
     if (handle < 0 || (unsigned long)handle > UINT32_MAX) {
-        errno = ENOENT;
+        errno = handle < 0 ? neutrino_errno(handle) : EOVERFLOW;
         return NULL;
     }
 
@@ -67,7 +67,7 @@ struct dirent* readdir(DIR* directory) {
         directory->handle,
         (long)(uintptr_t)&native_entry);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return NULL;
     }
     if (result == 0) {
@@ -116,7 +116,7 @@ int closedir(DIR* directory) {
     free(directory->path);
     free(directory);
     if (result < 0) {
-        errno = EBADF;
+        errno = neutrino_errno(result);
         return -1;
     }
     return 0;
@@ -130,7 +130,7 @@ void rewinddir(DIR* directory) {
 
     long replacement = open_directory(directory->path);
     if (replacement < 0 || (unsigned long)replacement > UINT32_MAX) {
-        errno = EIO;
+        errno = replacement < 0 ? neutrino_errno(replacement) : EOVERFLOW;
         return;
     }
 

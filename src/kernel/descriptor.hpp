@@ -1,5 +1,7 @@
 #pragma once
 
+#include <neutrino/error.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -72,7 +74,7 @@ constexpr uint32_t kTypeSensor =
 constexpr uint32_t kTypeServiceRegistry =
     static_cast<uint32_t>(descriptor_defs::Type::ServiceRegistry);
 
-constexpr int64_t kWouldBlock = -2;
+constexpr int64_t kWouldBlock = -NEUTRINO_EAGAIN;
 
 enum class Flag : uint64_t {
     Readable   = 1ull << 0,

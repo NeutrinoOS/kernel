@@ -217,7 +217,7 @@ void* dlopen(const char* path, int mode) {
     }
     long result = raw_dynamic_load(path, mode);
     if (result <= 0 || initialize_dynamic_object((uintptr_t)result, mode) != 0) {
-        errno = ENOENT;
+        errno = result < 0 ? neutrino_errno(result) : ENOENT;
         g_dlerror = "unable to load or initialize shared object";
         return NULL;
     }
@@ -234,7 +234,8 @@ void* dlsym(void* handle, const char* name) {
     long result = neutrino_raw_syscall2(NEUTRINO_DYNAMIC_SYMBOL,
                                         (long)(uintptr_t)handle,
                                         (long)(uintptr_t)name);
-    if (result == 0) {
+    if (result <= 0) {
+        errno = result < 0 ? neutrino_errno(result) : ENOENT;
         g_dlerror = "symbol not found";
         return NULL;
     }

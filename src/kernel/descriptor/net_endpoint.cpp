@@ -271,7 +271,7 @@ void complete_waiter(EndpointWaiter* waiter, int64_t result) {
         release_waiter(waiter);
         return;
     }
-    (void)process::wake_with_result(*waiter->proc, result);
+    (void)process::wake_with_result(*waiter->proc, result == -1 ? -NEUTRINO_EIO : result);
     release_waiter(waiter);
 }
 
@@ -280,7 +280,7 @@ int64_t ring_copy_out_to_user(Ring& ring,
                               uint64_t user_address,
                               size_t max_bytes) {
     if (user_address == 0 || proc.address_space == 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     size_t copied = 0;
     while (copied < max_bytes && ring.count > 0) {
@@ -291,7 +291,7 @@ int64_t ring_copy_out_to_user(Ring& ring,
                               user_address + copied,
                               ring.buffer + ring.head,
                               chunk)) {
-            return copied > 0 ? static_cast<int64_t>(copied) : -1;
+            return copied > 0 ? static_cast<int64_t>(copied) : -NEUTRINO_EFAULT;
         }
         ring.head = (ring.head + chunk) % kEndpointBufferSize;
         ring.count -= chunk;
@@ -305,7 +305,7 @@ int64_t ring_copy_in_from_user(Ring& ring,
                                uint64_t user_address,
                                size_t max_bytes) {
     if (user_address == 0 || proc.address_space == 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     size_t copied = 0;
     while (copied < max_bytes && ring.count < kEndpointBufferSize) {
@@ -317,7 +317,7 @@ int64_t ring_copy_in_from_user(Ring& ring,
                                 ring.buffer + ring.tail,
                                 user_address + copied,
                                 chunk)) {
-            return copied > 0 ? static_cast<int64_t>(copied) : -1;
+            return copied > 0 ? static_cast<int64_t>(copied) : -NEUTRINO_EFAULT;
         }
         ring.tail = (ring.tail + chunk) % kEndpointBufferSize;
         ring.count += chunk;

@@ -77,10 +77,11 @@ int uname(struct utsname* information) {
         errno = EFAULT;
         return -1;
     }
-    if (neutrino_raw_syscall2(NEUTRINO_SYSTEM_INFO,
+    long syscall_status = neutrino_raw_syscall2(NEUTRINO_SYSTEM_INFO,
                               (long)(uintptr_t)information,
-                              (long)sizeof(*information)) < 0) {
-        errno = EIO;
+                              (long)sizeof(*information));
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -132,7 +133,7 @@ void* mmap(void* address,
             map_flags);
     }
     if (result < 0) {
-        errno = ENOMEM;
+        errno = neutrino_errno(result);
         return MAP_FAILED;
     }
     return (void*)(uintptr_t)result;
@@ -158,19 +159,21 @@ int mprotect(void* address, size_t length, int protection) {
     unsigned map_flags = 0;
     if ((protection & PROT_WRITE) != 0) map_flags |= NEUTRINO_MAP_WRITE;
     if ((protection & PROT_EXEC) != 0) map_flags |= NEUTRINO_MAP_EXECUTE;
-    if (neutrino_raw_syscall3(NEUTRINO_PROTECT_MEMORY,
+    long syscall_status = neutrino_raw_syscall3(NEUTRINO_PROTECT_MEMORY,
                               (long)(uintptr_t)address,
                               (long)length,
-                              map_flags) < 0) {
-        errno = EACCES;
+                              map_flags);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
 }
 
 int neutrino_enable_write_execute(void) {
-    if (neutrino_raw_syscall0(NEUTRINO_MEMORY_WRITE_EXECUTE_ENABLE) < 0) {
-        errno = EACCES;
+    long syscall_status = neutrino_raw_syscall0(NEUTRINO_MEMORY_WRITE_EXECUTE_ENABLE);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -207,7 +210,7 @@ ssize_t getrandom(void* buffer, size_t length, unsigned flags) {
     long result = neutrino_raw_syscall2(
         NEUTRINO_RANDOM_GET, (long)(uintptr_t)buffer, (long)length);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return (ssize_t)result;
@@ -255,10 +258,11 @@ int getpagesize(void) { return kNeutrinoPageSize; }
 
 long sysconf(int name) {
     struct neutrino_process_limits limits;
-    if (neutrino_raw_syscall2(NEUTRINO_PROCESS_GET_LIMITS,
+    long syscall_status = neutrino_raw_syscall2(NEUTRINO_PROCESS_GET_LIMITS,
                               0,
-                              (long)(uintptr_t)&limits) < 0) {
-        errno = EIO;
+                              (long)(uintptr_t)&limits);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
 
@@ -560,11 +564,12 @@ int getrlimit(int resource, struct rlimit* limits) {
     }
 
     struct neutrino_process_limits process_limits;
-    if (neutrino_raw_syscall2(
+    long syscall_status = neutrino_raw_syscall2(
             NEUTRINO_PROCESS_GET_LIMITS,
             0,
-            (long)(uintptr_t)&process_limits) < 0) {
-        errno = EIO;
+            (long)(uintptr_t)&process_limits);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
 
@@ -610,11 +615,12 @@ int setrlimit(int resource, const struct rlimit* limits) {
     }
 
     struct neutrino_process_limits process_limits;
-    if (neutrino_raw_syscall2(
+    long syscall_status = neutrino_raw_syscall2(
             NEUTRINO_PROCESS_GET_LIMITS,
             0,
-            (long)(uintptr_t)&process_limits) < 0) {
-        errno = EIO;
+            (long)(uintptr_t)&process_limits);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
 
@@ -641,11 +647,12 @@ int setrlimit(int resource, const struct rlimit* limits) {
             return -1;
     }
 
-    if (neutrino_raw_syscall2(
+    syscall_status = neutrino_raw_syscall2(
             NEUTRINO_PROCESS_SET_LIMITS,
             0,
-            (long)(uintptr_t)&process_limits) < 0) {
-        errno = EPERM;
+            (long)(uintptr_t)&process_limits);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -758,7 +765,7 @@ int poll(struct pollfd* descriptors, nfds_t count, int timeout) {
     long result = neutrino_raw_syscall2(
         14, (long)(uintptr_t)waits, (long)wait_count);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     for (size_t i = 0; i < wait_count; ++i) {

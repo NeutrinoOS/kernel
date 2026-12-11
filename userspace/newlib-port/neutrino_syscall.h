@@ -1,5 +1,7 @@
 #pragma once
 
+#include "neutrino_errno.h"
+
 #include <stddef.h>
 #include <stdint.h>
 

@@ -49,7 +49,7 @@ NEWLIB_CRT0 := $(NEWLIB_LIBRARY_DIR)/crt0.o
 NEWLIB_PLATFORM_HEADER_NAMES := arpa/inet.h dlfcn.h dirent.h netdb.h netinet/in.h netinet/tcp.h \
                                poll.h pthread.h sched.h semaphore.h stdatomic.h sys/ioctl.h \
                                sys/mman.h sys/poll.h sys/random.h sys/resource.h sys/socket.h sys/utsname.h \
-                               neutrino/exception_context.h signal.h sys/ucontext.h time.h ucontext.h unistd.h
+                               neutrino/exception_context.h neutrino/error.h signal.h sys/ucontext.h time.h ucontext.h unistd.h
 NEWLIB_PLATFORM_HEADERS := $(addprefix $(NEWLIB_PLATFORM_INCLUDE_DIR)/,$(NEWLIB_PLATFORM_HEADER_NAMES))
 NEWLIB_PORT_OBJ_DIR := $(OBJ_DIR)/newlib-port
 NEWLIB_PORT_OBJECTS := $(NEWLIB_PORT_OBJ_DIR)/start.o \
@@ -69,7 +69,7 @@ endif
 NEWLIB_CFLAGS := -O2 $(NEWLIB_DEBUG_FLAGS) -ffreestanding -fno-builtin \
                  -fno-stack-protector -nostdlib $(NEWLIB_ARCH_FLAGS) -fPIE -D_POSIX_THREADS=200809L
 NEWLIB_PORT_CFLAGS := $(NEWLIB_CFLAGS) -std=c11 -Wall -Wextra -Wpedantic \
-                      -I$(NEWLIB_PORT_DIR)/include \
+                      -I$(NEWLIB_PORT_DIR)/include -I../shared/include \
                       -isystem $(NEWLIB_INCLUDE_DIR) -I$(NEWLIB_PORT_DIR)
 NEWLIB_PORT_CXXFLAGS := $(filter-out -std=c11,$(NEWLIB_PORT_CFLAGS)) -std=c++17 \
                         -fno-gnu-unique \
@@ -165,6 +165,12 @@ $(NEWLIB_PLATFORM_INCLUDE_DIR)/%.h: $(NEWLIB_PORT_DIR)/include/%.h $(NEWLIB_LIBC
 	cp $< $@
 
 $(NEWLIB_PLATFORM_INCLUDE_DIR)/neutrino/exception_context.h: ../shared/include/neutrino/exception_context.h $(NEWLIB_LIBC)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(NEWLIB_PORT_OBJECTS): ../shared/include/neutrino/error.h $(NEWLIB_PORT_DIR)/neutrino_errno.h
+
+$(NEWLIB_PLATFORM_INCLUDE_DIR)/neutrino/error.h: ../shared/include/neutrino/error.h $(NEWLIB_LIBC)
 	@mkdir -p $(dir $@)
 	cp $< $@
 

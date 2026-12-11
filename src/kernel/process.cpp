@@ -1,3 +1,4 @@
+#include <neutrino/error.h>
 #include "process.hpp"
 
 #include "platform/percpu.hpp"
@@ -653,7 +654,7 @@ void wake_ready_sleepers(uint64_t current_tick) {
         }
         proc.sleep_until_tick = 0;
         if (proc.wait_reason == WaitReason::Futex) {
-            (void)wake_with_result(proc, -3);
+            (void)wake_with_result(proc, -NEUTRINO_ETIMEDOUT);
         } else {
             (void)wake(proc);
         }
@@ -912,7 +913,7 @@ int64_t wait_child(Task& caller,
             (static_cast<uint64_t>(child.tid) << 16) | child.exit_code);
     }
     if (!found_child || nonblocking) {
-        return found_child ? -2 : -1;
+        return found_child ? -NEUTRINO_EAGAIN : -NEUTRINO_ECHILD;
     }
     caller.wait_child_pid = child_pid;
     caller.wait_reason = WaitReason::Child;
@@ -972,7 +973,7 @@ int64_t receive_event(Task& caller,
         return 0;
     }
     if (nonblocking) {
-        return -2;
+        return -NEUTRINO_EAGAIN;
     }
     // Publish the wait state while holding the queue lock so a sender cannot
     // enqueue between the empty check and waiter registration.
@@ -1381,9 +1382,9 @@ bool trace_stopped(Task& tracer, uint32_t target_pid) {
 int64_t futex_wait(Task& caller,
                    uint64_t user_address,
                    uint32_t expected) {
-    if ((user_address & (alignof(uint32_t) - 1)) != 0 ||
-        !vm::is_user_range(user_address, sizeof(uint32_t))) {
-        return -1;
+    if ((user_address & (alignof(uint32_t) - 1)) != 0) return -NEUTRINO_EINVAL;
+    if (!vm::is_user_range(user_address, sizeof(uint32_t))) {
+        return -NEUTRINO_EFAULT;
     }
     sync::IrqLockGuard guard(g_futex_lock);
     uint32_t observed = 0;
@@ -1391,10 +1392,10 @@ int64_t futex_wait(Task& caller,
                             &observed,
                             user_address,
                             sizeof(observed))) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     if (observed != expected) {
-        return -2;
+        return -NEUTRINO_EAGAIN;
     }
     caller.waiting_on = reinterpret_cast<void*>(user_address);
     caller.wait_reason = WaitReason::Futex;
@@ -1406,10 +1407,9 @@ int64_t futex_wait_timed(Task& caller,
                          uint64_t user_address,
                          uint32_t expected,
                          uint64_t timeout_ns) {
-    if (timeout_ns == 0) return -3;
-    if ((user_address & (alignof(uint32_t) - 1)) != 0 ||
-        !vm::is_user_range(user_address, sizeof(uint32_t))) {
-        return -1;
+    if ((user_address & (alignof(uint32_t) - 1)) != 0) return -NEUTRINO_EINVAL;
+    if (!vm::is_user_range(user_address, sizeof(uint32_t))) {
+        return -NEUTRINO_EFAULT;
     }
     sync::IrqLockGuard guard(g_futex_lock);
     uint32_t observed = 0;
@@ -1417,9 +1417,10 @@ int64_t futex_wait_timed(Task& caller,
                             &observed,
                             user_address,
                             sizeof(observed))) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
-    if (observed != expected) return -2;
+    if (observed != expected) return -NEUTRINO_EAGAIN;
+    if (timeout_ns == 0) return -NEUTRINO_ETIMEDOUT;
     uint64_t ticks = timekeeping::ticks_for_duration_ns(timeout_ns);
     uint64_t now = timekeeping::tick_count();
     caller.sleep_until_tick =

@@ -176,7 +176,7 @@ int evaluate_waits(Table& table,
                    descriptor_defs::DescriptorWait* items,
                    size_t count) {
     if (items == nullptr || count == 0 || count > kMaxWaitDescriptors) {
-        return -1;
+        return -NEUTRINO_EINVAL;
     }
 
     uint32_t ready_count = 0;
@@ -187,14 +187,14 @@ int evaluate_waits(Table& table,
         if ((item.events &
              ~(descriptor_defs::kWaitRead | descriptor_defs::kWaitWrite)) != 0 ||
             item.events == 0) {
-            return -1;
+            return -NEUTRINO_EINVAL;
         }
         DescriptorEntry* entry = lookup_entry(table, item.handle);
         if (entry == nullptr) {
-            return -1;
+            return -NEUTRINO_EBADF;
         }
         if (!query_entry_wait(*entry, item.events, item.revents)) {
-            return -1;
+            return -NEUTRINO_ENOTSUP;
         }
         if (item.revents != 0) {
             ++ready_count;
@@ -482,23 +482,24 @@ int64_t read(process::Task& proc,
              uint64_t offset) {
     DescriptorEntry* entry = lookup_entry(table, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (!has_flag(entry->flags, Flag::Readable)) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (entry->ops == nullptr || entry->ops->read == nullptr) {
-        return -1;
+        return -NEUTRINO_ENOTSUP;
     }
     if (!is_kernel_process(proc) &&
         !vm::validate_user_buffer(proc.address_space,
                                   user_address,
                                   static_cast<size_t>(length),
                                   true)) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     entry->last_access_tick = 0;
-    return entry->ops->read(proc, *entry, user_address, length, offset);
+    const auto result = entry->ops->read(proc, *entry, user_address, length, offset);
+    return result == -1 ? -NEUTRINO_EIO : result;
 }
 
 int64_t write(process::Task& proc,
@@ -509,23 +510,24 @@ int64_t write(process::Task& proc,
               uint64_t offset) {
     DescriptorEntry* entry = lookup_entry(table, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (!has_flag(entry->flags, Flag::Writable)) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (entry->ops == nullptr || entry->ops->write == nullptr) {
-        return -1;
+        return -NEUTRINO_ENOTSUP;
     }
     if (!is_kernel_process(proc) &&
         !vm::validate_user_buffer(proc.address_space,
                                   user_address,
                                   static_cast<size_t>(length),
                                   false)) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     entry->last_access_tick = 0;
-    return entry->ops->write(proc, *entry, user_address, length, offset);
+    const auto result = entry->ops->write(proc, *entry, user_address, length, offset);
+    return result == -1 ? -NEUTRINO_EIO : result;
 }
 
 bool close(process::Task& proc, Table& table, uint32_t handle) {
@@ -587,16 +589,16 @@ int get_property_trusted(Table& table,
                          size_t out_size) {
     DescriptorEntry* entry = lookup_entry(table, handle);
     if (entry == nullptr) {
-        return -1;
+        return -NEUTRINO_EBADF;
     }
     if (property ==
         static_cast<uint32_t>(descriptor_defs::Property::CommonName)) {
         if (entry->name == nullptr || out == nullptr || out_size == 0) {
-            return -1;
+            return -NEUTRINO_EINVAL;
         }
         size_t name_len = string_util::length(entry->name);
         if (name_len + 1 > out_size) {
-            return -1;
+            return -NEUTRINO_ERANGE;
         }
         char* dest = reinterpret_cast<char*>(out);
         for (size_t i = 0; i <= name_len; ++i) {
@@ -605,12 +607,13 @@ int get_property_trusted(Table& table,
         return 0;
     }
     if (entry->ops == nullptr || entry->ops->get_property == nullptr) {
-        return -1;
+        return -NEUTRINO_ENOTSUP;
     }
     if (out == nullptr && out_size != 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
-    return entry->ops->get_property(*entry, property, out, out_size);
+    const auto result = entry->ops->get_property(*entry, property, out, out_size);
+    return result == -1 ? -NEUTRINO_EIO : result;
 }
 
 int get_property(process::Task& proc,
@@ -622,7 +625,7 @@ int get_property(process::Task& proc,
     size_t out_size = static_cast<size_t>(size);
     if (!is_kernel_process(proc) &&
         !vm::validate_user_buffer(proc.address_space, out_ptr, out_size, true)) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     return get_property_trusted(table,
                                 handle,
@@ -639,14 +642,14 @@ int set_property(process::Task& proc,
                  uint64_t size) {
     const void* in = reinterpret_cast<const void*>(in_ptr);
     if (in == nullptr && size != 0) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     if (!is_kernel_process(proc) &&
         !vm::validate_user_buffer(proc.address_space,
                                   in_ptr,
                                   static_cast<size_t>(size),
                                   false)) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
     return set_property_trusted(table,
                                 handle,
@@ -661,12 +664,13 @@ int set_property_trusted(Table& table,
                          const void* in,
                          size_t size) {
     DescriptorEntry* entry = lookup_entry(table, handle);
-    if (entry == nullptr || entry->ops == nullptr ||
-        entry->ops->set_property == nullptr ||
-        (in == nullptr && size != 0)) {
-        return -1;
+    if (entry == nullptr) return -NEUTRINO_EBADF;
+    if (in == nullptr && size != 0) return -NEUTRINO_EFAULT;
+    if (entry->ops == nullptr || entry->ops->set_property == nullptr) {
+        return -NEUTRINO_ENOTSUP;
     }
-    return entry->ops->set_property(*entry, property, in, size);
+    const auto result = entry->ops->set_property(*entry, property, in, size);
+    return result == -1 ? -NEUTRINO_EIO : result;
 }
 
 int wait(process::Task& proc,
@@ -674,7 +678,7 @@ int wait(process::Task& proc,
          uint64_t user_address,
          size_t count) {
     if (user_address == 0 || count == 0 || count > kMaxWaitDescriptors) {
-        return -1;
+        return -NEUTRINO_EINVAL;
     }
 
     descriptor_defs::DescriptorWait items[kMaxWaitDescriptors];
@@ -682,19 +686,17 @@ int wait(process::Task& proc,
                             items,
                             user_address,
                             count * sizeof(items[0]))) {
-        return -1;
+        return -NEUTRINO_EFAULT;
     }
 
     int ready = evaluate_waits(table, items, count);
-    if (ready < 0) {
-        return -1;
-    }
+    if (ready < 0) return ready;
     if (ready > 0) {
         if (!vm::copy_to_user(proc.address_space,
                               user_address,
                               items,
                               count * sizeof(items[0]))) {
-            return -1;
+            return -NEUTRINO_EFAULT;
         }
         return ready;
     }
@@ -726,7 +728,7 @@ int wait(process::Task& proc,
                               user_address,
                               proc.wait_descriptors,
                               count * sizeof(proc.wait_descriptors[0]))) {
-            result = -1;
+            result = -NEUTRINO_EFAULT;
         }
         proc.wait_descriptors_user = 0;
         proc.wait_descriptor_count = 0;
@@ -755,7 +757,7 @@ void service_waiters() {
         int ready = evaluate_waits(proc->resources->descriptors,
                                    proc->wait_descriptors,
                                    count);
-        if (ready <= 0) {
+        if (ready == 0) {
             continue;
         }
         if (!process::begin_wake(*proc)) {
@@ -763,11 +765,11 @@ void service_waiters() {
         }
 
         int result = ready;
-        if (!vm::copy_to_user(proc->address_space,
+        if (ready > 0 && !vm::copy_to_user(proc->address_space,
                               proc->wait_descriptors_user,
                               proc->wait_descriptors,
                               count * sizeof(proc->wait_descriptors[0]))) {
-            result = -1;
+            result = -NEUTRINO_EFAULT;
         }
 
         proc->wait_descriptors_user = 0;

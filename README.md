@@ -286,6 +286,14 @@ security, and privileged administration follow in that order. All userspace
 must be rebuilt against the ABI 2.0 headers because the remaining numeric call
 identifiers are intentionally incompatible with ABI 1.x.
 
+Syscall ABI 3.0 standardizes failures as negative values from the shared
+`neutrino_error` enum. Rebuild all userspace, including the Newlib platform
+library, with the updated headers. The stable numbers are defined in
+[`shared/include/neutrino/error.h`](shared/include/neutrino/error.h).
+Would-block and changed futex values return `-NEUTRINO_EAGAIN`; timed futex
+waits return `-NEUTRINO_ETIMEDOUT`. Newlib translates these wire numbers into
+its own `errno` values. Legacy boolean backends use coarse fallback errors.
+
 ABI 2.2 gives every authenticated userspace principal a private persistent
 settings hive. `settings_get` and `settings_set` always address that caller's
 hive; no API accepts another user identity. Its file ACL has exactly one entry

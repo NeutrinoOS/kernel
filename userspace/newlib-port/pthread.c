@@ -424,7 +424,8 @@ int pthread_cond_timedwait(pthread_cond_t* cond,
     long wait_result = raw_futex_wait_timed(word, sequence, timeout);
     error = pthread_mutex_lock(mutex);
     if (error != 0) return error;
-    return wait_result == -3 ? ETIMEDOUT : 0;
+    return wait_result < 0 && wait_result != -NEUTRINO_EAGAIN
+               ? neutrino_errno(wait_result) : 0;
 }
 
 int pthread_once(pthread_once_t* once, void (*routine)(void)) {

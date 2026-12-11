@@ -73,7 +73,7 @@ ssize_t _read(int fd, void* buffer, size_t length) {
     }
 
     if (result < 0) {
-        errno = result == -2 ? EAGAIN : EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return (ssize_t)result;
@@ -122,7 +122,7 @@ ssize_t _write(int fd, const void* buffer, size_t length) {
     }
 
     if (result < 0) {
-        errno = result == -2 ? EAGAIN : EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return (ssize_t)result;
@@ -163,7 +163,7 @@ int _open(const char* path, int flags, ...) {
         open_flags);
 
     if (handle < 0 || handle > INT32_MAX - kFileDescriptorOffset) {
-        errno = ENOENT;
+        errno = handle < 0 ? neutrino_errno(handle) : EMFILE;
         return -1;
     }
     return (int)handle + kFileDescriptorOffset;
@@ -180,8 +180,9 @@ int _close(int fd) {
     if (file_handle_from_fd(fd, &handle) < 0) {
         return -1;
     }
-    if (neutrino_raw_syscall1(NEUTRINO_FILE_CLOSE, handle) < 0) {
-        errno = EBADF;
+    long syscall_status = neutrino_raw_syscall1(NEUTRINO_FILE_CLOSE, handle);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -196,8 +197,9 @@ int _fsync(int fd) {
     if (file_handle_from_fd(fd, &handle) < 0) {
         return -1;
     }
-    if (neutrino_raw_syscall1(NEUTRINO_FILE_SYNC, handle) < 0) {
-        errno = EIO;
+    long syscall_status = neutrino_raw_syscall1(NEUTRINO_FILE_SYNC, handle);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -230,11 +232,11 @@ int _fstat(int fd, struct stat* status) {
     }
     uint32_t handle;
     struct neutrino_file_metadata metadata;
-    if (file_handle_from_fd(fd, &handle) < 0 ||
-        neutrino_raw_syscall2(NEUTRINO_FILE_STAT,
-                              handle,
-                              (long)(uintptr_t)&metadata) < 0) {
-        errno = EBADF;
+    if (file_handle_from_fd(fd, &handle) < 0) return -1;
+    long result = neutrino_raw_syscall2(NEUTRINO_FILE_STAT, handle,
+                                       (long)(uintptr_t)&metadata);
+    if (result < 0) {
+        errno = neutrino_errno(result);
         return -1;
     }
     status->st_mode = S_IFREG | 0600;
@@ -264,7 +266,7 @@ off_t _lseek(int fd, off_t offset, int whence) {
     long result = neutrino_raw_syscall3(
         NEUTRINO_FILE_SEEK, handle, (long)offset, whence);
     if (result < 0) {
-        errno = EINVAL;
+        errno = neutrino_errno(result);
         return (off_t)-1;
     }
     return (off_t)result;
@@ -276,10 +278,11 @@ int _stat(const char* path, struct stat* status) {
         return -1;
     }
     struct neutrino_file_metadata metadata;
-    if (neutrino_raw_syscall2(NEUTRINO_PATH_STAT,
+    long syscall_status = neutrino_raw_syscall2(NEUTRINO_PATH_STAT,
                               (long)(uintptr_t)path,
-                              (long)(uintptr_t)&metadata) < 0) {
-        errno = ENOENT;
+                              (long)(uintptr_t)&metadata);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     *status = (struct stat){0};
@@ -306,7 +309,7 @@ ssize_t pread(int fd, void* buffer, size_t length, off_t offset) {
         (long)length,
         (long)offset);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return (ssize_t)result;
@@ -332,7 +335,7 @@ int clock_gettime(clockid_t clock_id, struct timespec* value) {
     }
     long result = neutrino_raw_syscall1(NEUTRINO_CLOCK_GET, clock_kind);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     uint64_t nanoseconds = (uint64_t)result;
@@ -348,7 +351,7 @@ void* _sbrk(ptrdiff_t increment) {
             kHeapGrowthGranularity,
             NEUTRINO_MAP_WRITE);
         if (address < 0) {
-            errno = ENOMEM;
+            errno = neutrino_errno(address);
             return (void*)-1;
         }
         g_heap_base = (unsigned char*)(uintptr_t)address;
@@ -401,7 +404,7 @@ void* _sbrk(ptrdiff_t increment) {
             NEUTRINO_MAP_WRITE);
         if (address < 0 ||
             (uintptr_t)address != (uintptr_t)(g_heap_base + g_heap_mapped)) {
-            errno = ENOMEM;
+            errno = address < 0 ? neutrino_errno(address) : ENOMEM;
             return (void*)-1;
         }
         g_heap_mapped += mapped_length;
@@ -449,7 +452,7 @@ int _gettimeofday(struct timeval* time_value, void* timezone_value) {
         (long)(uintptr_t)&snapshot,
         sizeof(snapshot));
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     time_value->tv_sec = (time_t)snapshot.unix_seconds;
@@ -460,7 +463,7 @@ int _gettimeofday(struct timeval* time_value, void* timezone_value) {
 int _getpid(void) {
     long result = neutrino_raw_syscall0(NEUTRINO_PROCESS_ID);
     if (result < 0 || result > INT32_MAX) {
-        errno = ESRCH;
+        errno = result < 0 ? neutrino_errno(result) : EOVERFLOW;
         return -1;
     }
     return (int)result;
@@ -477,7 +480,7 @@ int _unlink(const char* path) {
     long result = neutrino_raw_syscall1(
         NEUTRINO_FILE_REMOVE, (long)(uintptr_t)path);
     if (result < 0) {
-        errno = (result >= -4095) ? (int)-result : EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return 0;
@@ -485,9 +488,10 @@ int _unlink(const char* path) {
 
 int _mkdir(const char* path, mode_t mode) {
     (void)mode;
-    if (neutrino_raw_syscall1(
-            NEUTRINO_DIRECTORY_CREATE, (long)(uintptr_t)path) < 0) {
-        errno = EIO;
+    long syscall_status = neutrino_raw_syscall1(
+            NEUTRINO_DIRECTORY_CREATE, (long)(uintptr_t)path);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -497,16 +501,17 @@ int _rmdir(const char* path) {
     long result = neutrino_raw_syscall1(
         NEUTRINO_DIRECTORY_REMOVE, (long)(uintptr_t)path);
     if (result < 0) {
-        errno = (result >= -4095) ? (int)-result : EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return 0;
 }
 
 int _chdir(const char* path) {
-    if (neutrino_raw_syscall1(
-            NEUTRINO_PROCESS_SET_CWD, (long)(uintptr_t)path) < 0) {
-        errno = ENOENT;
+    long syscall_status = neutrino_raw_syscall1(
+            NEUTRINO_PROCESS_SET_CWD, (long)(uintptr_t)path);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         return -1;
     }
     return 0;
@@ -518,7 +523,7 @@ char* _getcwd(char* buffer, size_t size) {
         (long)(uintptr_t)buffer,
         (long)size);
     if (result < 0) {
-        errno = ERANGE;
+        errno = neutrino_errno(result);
         return NULL;
     }
     return buffer;
@@ -534,7 +539,7 @@ int getentropy(void* buffer, size_t length) {
         (long)(uintptr_t)buffer,
         (long)length);
     if (result < 0) {
-        errno = EIO;
+        errno = neutrino_errno(result);
         return -1;
     }
     return 0;
@@ -555,8 +560,9 @@ int nanosleep(const struct timespec* duration, struct timespec* remaining) {
     uint64_t nanoseconds =
         (uint64_t)duration->tv_sec * 1000000000ull +
         (uint64_t)duration->tv_nsec;
-    if (neutrino_raw_syscall1(NEUTRINO_SLEEP, (long)nanoseconds) < 0) {
-        errno = EINTR;
+    long syscall_status = neutrino_raw_syscall1(NEUTRINO_SLEEP, (long)nanoseconds);
+    if (syscall_status < 0) {
+        errno = neutrino_errno(syscall_status);
         if (remaining != NULL) {
             *remaining = *duration;
         }

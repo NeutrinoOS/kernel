@@ -39,7 +39,7 @@ int32_t create_file_at(process::Task& proc,
                        uint32_t dir_handle,
                        const char* name);
 bool close_file(process::Task& proc, uint32_t handle);
-bool sync_file(process::Task& proc, uint32_t handle);
+int32_t sync_file(process::Task& proc, uint32_t handle);
 int64_t read_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                   uint64_t length);
 int64_t read_file_at(process::Task& proc, uint32_t handle,
@@ -48,9 +48,9 @@ int64_t write_file(process::Task& proc, uint32_t handle, uint64_t user_addr,
                    uint64_t length);
 int64_t seek_file(process::Task& proc, uint32_t handle,
                   int64_t offset, uint32_t whence);
-bool stat_file(process::Task& proc, uint32_t handle, Metadata& metadata);
-bool stat_path(process::Task& proc, const char* path, Metadata& metadata);
-uint64_t map_file_private(process::Task& proc,
+int32_t stat_file(process::Task& proc, uint32_t handle, Metadata& metadata);
+int32_t stat_path(process::Task& proc, const char* path, Metadata& metadata);
+int64_t map_file_private(process::Task& proc,
                           uint32_t handle,
                           uint64_t file_offset,
                           size_t length,
@@ -61,10 +61,10 @@ int32_t open_directory_root(process::Task& proc);
 int32_t open_directory_at(process::Task& proc,
                           uint32_t dir_handle,
                           const char* name);
-bool create_directory(process::Task& proc, const char* path);
+int32_t create_directory(process::Task& proc, const char* path);
 bool remove_file(process::Task& proc, const char* path);
 bool remove_directory(process::Task& proc, const char* path);
-// Returns zero on success or a negative POSIX errno value on failure.
+// Returns zero on success or a negative neutrino_error value on failure.
 int32_t remove_file_with_error(process::Task& proc, const char* path);
 int32_t remove_directory_with_error(process::Task& proc, const char* path);
 bool close_directory(process::Task& proc, uint32_t handle);
@@ -74,7 +74,7 @@ int64_t get_acl(process::Task& proc,
                 const char* path,
                 uint64_t user_entries,
                 uint64_t max_entries);
-bool set_acl(process::Task& proc,
+int32_t set_acl(process::Task& proc,
              const char* path,
              uint64_t user_entries,
              uint64_t entry_count);

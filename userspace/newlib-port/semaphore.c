@@ -133,12 +133,12 @@ static int wait_for_token(sem_t* sem,
                 result = raw_futex_wait_timed(&sem->__value, 0, timeout);
             }
             __atomic_sub_fetch(&sem->__waiters, 1, __ATOMIC_ACQ_REL);
-            if (result == -3) {
+            if (result == -NEUTRINO_ETIMEDOUT) {
                 errno = ETIMEDOUT;
                 return -1;
             }
-            if (result == -1) {
-                errno = EINVAL;
+            if (result < 0 && result != -NEUTRINO_EAGAIN) {
+                errno = neutrino_errno(result);
                 return -1;
             }
         } else {
