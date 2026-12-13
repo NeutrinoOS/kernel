@@ -72,6 +72,14 @@ UACPI_CFLAGS := -std=c11 $(DEBUG_CFLAGS) -ffreestanding -O2 -Wall -Wextra $(ARCH
 LDFLAGS    := -T $(ARCH_LINKER_SCRIPT) -nostdlib $(ARCH_LDFLAGS)
 
 # === QEMU configuration ===
+CPUS ?= 4
+ifneq ($(words $(CPUS)),1)
+$(error CPUS must be an integer from 1 to 16)
+endif
+ifneq ($(filter-out 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16,$(CPUS)),)
+$(error CPUS must be an integer from 1 to 16)
+endif
+export CPUS
 QEMU ?= $(ARCH_QEMU)
 QEMU_BIOS ?= $(ARCH_QEMU_BIOS)
 QEMU_NET_MAC ?= 52:54:00:12:34:56
@@ -137,7 +145,7 @@ ifeq ($(QEMU_HDA),1)
 QEMU_AUDIO_ARGS := -audiodev $(QEMU_AUDIO_DRIVER),id=audio0,$(QEMU_AUDIO_OPTIONS) \
 		-device ich9-intel-hda -device hda-output,audiodev=audio0
 endif
-QEMU_BASE_ARGS := $(ARCH_QEMU_BASE_ARGS)
+QEMU_BASE_ARGS := $(ARCH_QEMU_BASE_ARGS) -smp $(CPUS)
 QEMU_COMMON_ARGS := $(QEMU_BASE_ARGS) -cdrom $(TARGET_ISO)
 QEMU_INSTALLED_ARGS := $(QEMU_BASE_ARGS)
 QEMU_DEBUG_ARGS := -d int \
@@ -259,7 +267,7 @@ architecture-bootstrap: check-architecture-boundary $(ARCH_BOOTSTRAP_ELF)
 	@echo "Architecture bootstrap for $(ARCH) linked successfully"
 
 run-architecture-bootstrap: architecture-bootstrap
-	$(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) \
+	$(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) -smp $(CPUS) \
 		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0
 
 run-architecture-bootstrap-preview: architecture-bootstrap
@@ -267,7 +275,7 @@ run-architecture-bootstrap-preview: architecture-bootstrap
 		echo "Architecture $(ARCH) does not define a graphical bootstrap preview" >&2; \
 		exit 1; \
 	fi
-	$(QEMU) $(ARCH_BOOTSTRAP_PREVIEW_QEMU_ARGS) \
+	$(QEMU) $(ARCH_BOOTSTRAP_PREVIEW_QEMU_ARGS) -smp $(CPUS) \
 		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0
 
 check-architecture-bootstrap: architecture-bootstrap
@@ -278,7 +286,7 @@ check-architecture-bootstrap: architecture-bootstrap
 	@log_file=$$(mktemp); \
 	trap 'rm -f "$$log_file"' EXIT; \
 	status=0; \
-	timeout $(ARCH_BOOTSTRAP_TIMEOUT) $(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) \
+	timeout $(ARCH_BOOTSTRAP_TIMEOUT) $(QEMU) $(ARCH_BOOTSTRAP_QEMU_ARGS) -smp $(CPUS) \
 		-device loader,file=$(abspath $(ARCH_BOOTSTRAP_ELF)),cpu-num=0 \
 		>"$$log_file" 2>&1 || status=$$?; \
 	cat "$$log_file"; \
@@ -637,6 +645,7 @@ help:
 	@echo '  make print-live-packages   Show selected packages and dependencies'
 	@echo '  make run-arm64-disk        Refresh kernel and boot the existing ARM disk'
 	@echo 'Targets: x86_64 (default), aarch64 / arm64 (development port)'
+	@echo 'CPUS=4 sets QEMU CPU count for either target (1–16).'
 	@echo 'PACKAGES is optional; each target has its own default package set.'
 	@echo 'ARCH and LIVE_PACKAGES remain supported. x86 release builds: make iso-release.'
 
@@ -656,6 +665,7 @@ show-config: print-live-packages
 	@echo "Target:                 $(ARCH)"
 	@echo "Kernel compiler:        $(CXX)"
 	@echo "Image:                  $(TARGET_ISO)"
+	@echo "QEMU CPUs:              $(CPUS)"
 	@echo "Port complete:          $(ARCH_PORT_COMPLETE)"
 ifeq ($(ARCH),aarch64)
 	@echo "Requested resolution:   $(if $(strip $(AARCH64_RESOLUTION)),$(AARCH64_RESOLUTION),automatic)"

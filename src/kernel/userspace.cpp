@@ -15,6 +15,12 @@ namespace userspace {
     // syscall_entry, so it must not inherit whichever SWAPGS orientation led
     // the scheduler into its run loop.
     percpu::prepare_user_entry();
+    // The idle run loop can resume a task directly, without the interrupt
+    // reschedule path that normally applies a blocked syscall's wake result.
+    int64_t wait_result = 0;
+    if (process::consume_wait_result(proc, wait_result)) {
+        syscall::set_return_value(proc.context, static_cast<uint64_t>(wait_result));
+    }
     if (proc.has_context) {
         platform::userspace::enter_frame(proc.context);
     }

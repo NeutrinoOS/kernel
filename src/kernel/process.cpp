@@ -717,23 +717,33 @@ bool wake_with_result(Task& proc, int64_t result) {
 }
 
 void terminate(Task& proc, uint16_t exit_code) {
-    State state = load_state(proc);
-    for (;;) {
-        if (state == State::Waking) {
-            platform::cpu::relax();
-            state = load_state(proc);
-            continue;
+    Task* thread_joiner = nullptr;
+    {
+        // Join checks Terminated and reads exit_code under this same lock.
+        // Keep the state transition and exit metadata indivisible to joiners.
+        sync::IrqLockGuard guard(g_thread_lock);
+        State state = load_state(proc);
+        for (;;) {
+            if (state == State::Waking) {
+                platform::cpu::relax();
+                state = load_state(proc);
+                continue;
+            }
+            if (state == State::Unused || state == State::Allocating ||
+                state == State::Terminated || state == State::Reclaiming) {
+                return;
+            }
+            if (compare_exchange_state(proc, state, State::Terminated)) {
+                break;
+            }
         }
-        if (state == State::Unused || state == State::Allocating ||
-            state == State::Terminated || state == State::Reclaiming) {
-            return;
-        }
-        if (compare_exchange_state(proc, state, State::Terminated)) {
-            break;
+        proc.has_exited = true;
+        proc.exit_code = exit_code;
+        if (proc.is_thread && proc.thread_join_claimed) {
+            thread_joiner = proc.thread_joiner;
+            proc.thread_joiner = nullptr;
         }
     }
-    proc.has_exited = true;
-    proc.exit_code = exit_code;
     if (proc.is_thread) {
         log_message(LogLevel::Debug,
                     "Thread: tid=%u exited code=%u",
@@ -741,14 +751,6 @@ void terminate(Task& proc, uint16_t exit_code) {
                     static_cast<unsigned int>(exit_code));
     }
 
-    Task* thread_joiner = nullptr;
-    {
-        sync::IrqLockGuard guard(g_thread_lock);
-        if (proc.is_thread && proc.thread_join_claimed) {
-            thread_joiner = proc.thread_joiner;
-            proc.thread_joiner = nullptr;
-        }
-    }
     if (thread_joiner != nullptr &&
         thread_joiner->waiting_on == &proc &&
         thread_joiner->wait_reason == WaitReason::ThreadJoin) {

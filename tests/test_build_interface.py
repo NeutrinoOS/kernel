@@ -19,7 +19,7 @@ spec.loader.exec_module(arm_live)
 class InterfaceTests(unittest.TestCase):
     def make(self, *arguments):
         env = os.environ.copy()
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET", "ARCH", "PACKAGES", "LIVE_PACKAGES", "RESOLUTION", "AARCH64_RESOLUTION"):
+        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET", "ARCH", "PACKAGES", "LIVE_PACKAGES", "RESOLUTION", "AARCH64_RESOLUTION", "CPUS"):
             env.pop(name, None)
         return subprocess.run(["make", "--no-print-directory", *arguments], cwd=ROOT,
                               env=env, text=True, capture_output=True)
@@ -76,6 +76,42 @@ class InterfaceTests(unittest.TestCase):
                 os.environ["AARCH64_CPU"] = "cortex-a72"
                 args = arm_live.qemu_args(Path("test.iso"))
                 self.assertEqual(args[args.index("-cpu") + 1], "cortex-a72")
+
+    def test_arm_cpu_count(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CPUS", None)
+            self.assertEqual(arm_live.cpu_count(), 4)
+            for count in ("1", "2", "4", "16"):
+                os.environ["CPUS"] = count
+                self.assertEqual(arm_live.cpu_count(), int(count))
+            for count in ("0", "17", "-1", "four", "2,sockets=2"):
+                os.environ["CPUS"] = count
+                with self.assertRaisesRegex(SystemExit, "CPUS"):
+                    arm_live.cpu_count()
+
+    def test_shared_qemu_cpu_count(self):
+        for target in ("x86_64", "arm64"):
+            result = self.make("show-config", "TARGET=" + target, "CPUS=8", "PACKAGES=base-system")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("QEMU CPUs:              8", result.stdout)
+            for value in ("0", "17", "-1", "four", "2 4", "%"):
+                result = self.make("show-config", "TARGET=" + target, "CPUS=" + value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CPUS must be an integer from 1 to 16", result.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            probe = Path(temporary) / "cpus.mk"
+            probe.write_text("include Makefile\n$(info CPU_ARGS=$(QEMU_BASE_ARGS))\n"
+                             "cpu-probe:\n\t@python3 -c \"import os; print('EXPORTED_CPUS=' + os.environ['CPUS'])\"\n")
+            for target in ("x86_64", "arm64"):
+                result = self.make("-f", str(probe), "cpu-probe", "TARGET=" + target, "CPUS=8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("-smp 8"), 1)
+                self.assertIn("EXPORTED_CPUS=8", result.stdout)
+            firmware = Path(temporary) / "firmware.fd"
+            firmware.touch()
+            with patch.dict(os.environ, {"CPUS": "8", "AARCH64_UEFI": str(firmware)}):
+                args = arm_live.qemu_args(Path("test.iso"))
+                self.assertEqual(args[args.index("-smp") + 1], "8")
 
     def test_arm_resolution_configuration(self):
         self.assertEqual(arm_live.parse_resolution("01024X0768"), "1024x768")

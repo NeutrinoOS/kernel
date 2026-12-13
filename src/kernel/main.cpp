@@ -456,11 +456,11 @@ extern "C" void kernel_core_main() {
         hcf();
     }
 
-    log_message(LogLevel::Info, "Installing IDT");
+    log_message(LogLevel::Info, "Installing exception vectors");
     idt_install();
-    log_message(LogLevel::Info, "IDT installed");
+    log_message(LogLevel::Info, "Exception vectors installed");
 
-    log_message(LogLevel::Info, "Initializing per-CPU state (BSP)");
+    log_message(LogLevel::Info, "Initializing per-CPU state (boot CPU)");
     uint32_t bootstrap_processor_id =
         platform::interrupt_controller::current_processor_id();
     percpu::Cpu* bsp_cpu =
@@ -472,7 +472,7 @@ extern "C" void kernel_core_main() {
     percpu::initialize_cpu(*bsp_cpu);
     scheduler::register_cpu(bsp_cpu);
     log_message(LogLevel::Info,
-                "Bootstrap processor state installed (hardware ID=%u)",
+                "Boot CPU state installed (hardware ID=%u)",
                 bootstrap_processor_id);
 
     log_message(LogLevel::Info, "Initializing syscall interface");

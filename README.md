@@ -9,6 +9,9 @@ make live TARGET=x86_64 PACKAGES="base-system coreutils"
 make run-live TARGET=arm64 PACKAGES="coreutils system-tools text-tools"
 ```
 
+`CPUS` sets the QEMU CPU count for either architecture (default 4, range 1–16):
+`make run-live TARGET=arm64 CPUS=8` or `make run-live TARGET=x86_64 CPUS=8`.
+
 `live` builds a bootable live ISO; `run-live` builds it and starts QEMU.
 `TARGET` defaults to `x86_64`; `arm64` and `aarch64` select the ARM64
 QEMU development port. Quote package lists so Make receives them as one value.
@@ -454,7 +457,7 @@ initialization intentionally skip thermal-zone discovery as well.
 
 ### ARM64 development boot
 
-`make run-arm64-live` builds and boots the single-core QEMU virt development
+`make run-arm64-live` builds and boots the multiprocessor QEMU virt development
 image into the normal login and shell. `make check-arm64-userspace` and
 `make check-arm64-disk` exercise the production userspace and writable-root
 paths. See [the AArch64 port guide](src/arch/aarch64/README.md) for tools,

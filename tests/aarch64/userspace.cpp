@@ -61,14 +61,54 @@ void worker(void*) {
     while (!__atomic_load_n(&stop_worker, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&progress, uint64_t{1}, __ATOMIC_RELAXED);
     }
+    uint64_t simd = 0;
+    asm volatile("umov %0, v31.d[0]" : "=r"(simd));
+    if (simd != 0xa5a5a5a5a5a5a5a5ull) fail("worker SIMD context");
     thread_exit(7);
 }
+
+int check_smp() {
+    const long stats = descriptor_open(static_cast<uint32_t>(descriptor_defs::Type::CpuStats), 0);
+    descriptor_defs::CpuUsage before[16]{}, after[16]{};
+    const long bytes = stats < 0 ? -1 : descriptor_read(static_cast<uint32_t>(stats), before, sizeof(before));
+    if (bytes <= 0 || bytes % sizeof(before[0]) != 0) fail("SMP CPU statistics");
+    const size_t count = static_cast<size_t>(bytes) / sizeof(before[0]);
+    long tids[32]{};
+    // PID 1's threads are deliberately pinned by the shared scheduler. Run
+    // this probe in a child so it exercises application threads on every CPU.
+    for (auto& tid : tids) {
+        tid = thread_create_tls(worker, nullptr, &tls_cookie);
+        if (tid < 0) fail("SMP thread create");
+    }
+    if (sleep_ms(250) < 0) fail("SMP sleep");
+    __atomic_store_n(&stop_worker, 1u, __ATOMIC_RELEASE);
+    for (long tid : tids) {
+        const long result = thread_join(static_cast<uint32_t>(tid));
+        if (result != 7) {
+            char diagnostic[] = "join tid=00000000 result=0000000000000000\n";
+            const char digits[] = "0123456789abcdef";
+            for (size_t i = 0; i < 8; ++i) diagnostic[9 + i] = digits[(static_cast<uint64_t>(tid) >> ((7 - i) * 4)) & 15];
+            for (size_t i = 0; i < 16; ++i) diagnostic[25 + i] = digits[(static_cast<uint64_t>(result) >> ((15 - i) * 4)) & 15];
+            message(diagnostic);
+            fail("SMP thread join");
+        }
+    }
+    if (descriptor_read(static_cast<uint32_t>(stats), after, sizeof(after)) != bytes) fail("SMP CPU count changed");
+    for (size_t i = 0; i < count; ++i) {
+        if (after[i].user_ticks <= before[i].user_ticks) fail("CPU did not execute EL0 work");
+    }
+    descriptor_close(static_cast<uint32_t>(stats));
+    message("ARM64 userspace: all CPUs executed threaded EL0 work\n");
+    return 0;
+}
+
 }
 
 int main(uint64_t, uint64_t) {
     const long handle = descriptor_open(static_cast<uint32_t>(descriptor_defs::Type::Serial), 0);
     if (handle < 0) return 1;
     serial_handle = static_cast<uint32_t>(handle);
+    if (process_id() != 1) return check_smp();
     message("ARM64 userspace: entered EL0\n");
     if (const char* error = check_syscall_errors()) fail(error);
     message("ARM64 userspace: syscall error contract ok\n");
@@ -194,6 +234,7 @@ int main(uint64_t, uint64_t) {
     if (saved < 0 || file_write(static_cast<uint32_t>(saved), marker, sizeof(marker) - 1) != sizeof(marker) - 1 ||
         file_sync(static_cast<uint32_t>(saved)) < 0) fail("persistent marker");
     file_close(static_cast<uint32_t>(saved));
+    if (run_media_tool("@sys/binary/arm64-smoke.elf", "") != 0) fail("SMP child probe");
     // Exercise the normal dynamic loader when the selected image has FFmpeg.
     const long probe = file_open("@sys/binary/ffprobe.elf");
     if (probe >= 0) {

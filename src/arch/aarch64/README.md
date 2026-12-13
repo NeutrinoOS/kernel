@@ -6,11 +6,16 @@ xHCI. The image includes ARM64 builds of base-system, coreutils, system-tools,
 and text-tools, including the Newlib C utilities. Both a live RAM root with a
 write overlay and a directly writable AHCI root are tested.
 
-This remains a single-core development port (`ARCH_PORT_COMPLETE := 0`).
+This remains a development port (`ARCH_PORT_COMPLETE := 0`), with up to 16
+CPUs supported on QEMU virt through Limine’s multiprocessor handoff.
 The explicit development targets override the full-build gate without claiming
 complete board support. The implementation currently assumes QEMU virt's
-PL011, PL031 and GICv3 addresses; PSCI secondary-CPU startup, native dynamic
-kernel module relocations, and broader device support remain.
+PL011, PL031 and GICv3 addresses; native dynamic kernel module relocations
+and broader device support remain. Limine owns firmware/PSCI CPU startup;
+the kernel installs a private stack, translation tables, exception vectors,
+FP/SIMD access, GIC redistributor and scheduler timer on each secondary CPU.
+APs leave bootloader memory before allocator initialization and begin
+scheduling only after the boot CPU releases them.
 An e1000e adapter is attached to QEMU user-mode networking. Override its MAC
 with `QEMU_NET_MAC` (default `52:54:00:12:34:56`). The same architecture-neutral
 driver source used by the x86 loadable module is built into this development
@@ -32,6 +37,8 @@ with `AARCH64_UEFI`. `QEMU_AARCH64` overrides the emulator executable.
 ```sh
 make live TARGET=arm64
 make run-live TARGET=arm64
+# Four CPUs by default; choose 1–16 with CPUS.
+make run-live TARGET=arm64 CPUS=8
 # Optional custom set; base-system is included through package dependencies.
 make live TARGET=arm64 PACKAGES="coreutils text-tools"
 ```
@@ -76,14 +83,18 @@ make check-arm64-userspace
 make check-arm64-disk
 ```
 
-Both checks boot the production kernel, mount FAT, load a native PIE ELF as
+Both checks verify the requested CPU count is online, boot the production
+kernel, mount FAT, load a native PIE ELF as
 PID 1, and verify EL0 syscalls, demand paging, unmapping, timer preemption,
 sleep, thread creation/join, per-thread TLS, SIMD preservation, filesystem
 write/read/sync/remove, and e1000e transmit/receive through a raw ARP exchange. The disk check additionally reads a saved marker from
 the disk image on the host after QEMU exits. Results are captured in
 `out-aarch64/userspace-check.log`. Each check has a 60-second emulator deadline.
 The test images use a separate root and a dedicated test init; they do not
-replace the normal login image or its writable disk.
+replace the normal login image or its writable disk. A child application
+creates 32 CPU-bound threads and verifies that every CPU accrues EL0 ticks,
+that every thread joins, and that FP/SIMD state survives preemption.
+Use `make check-arm64-userspace CPUS=1` to check single-core behavior.
 
 ## Architecture bootstrap
 
@@ -140,8 +151,8 @@ anonymous pages and automatic stack growth. The architectural virtual timer
 provides scheduler ticks; exception return uses the selected task's kernel
 stack. ELF machine and relocation IDs are selected through platform contracts.
 
-The port must keep its completion gate closed until secondary-CPU startup and
-the remaining platform contracts have end-to-end validation.
+The port keeps its completion gate closed while the remaining platform
+contracts and broader device support are incomplete.
 
 
 Wall time is seeded from QEMU virt's PL031 RTC through

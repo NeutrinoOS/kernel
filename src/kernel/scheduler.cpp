@@ -357,8 +357,9 @@ void register_cpu(percpu::Cpu* cpu) {
     g_slice_duration_ticks[idx] = 0;
     cpu->registered = true;
     log_message(LogLevel::Info,
-                "Scheduler: registered CPU (LAPIC=%u total=%u)",
-                cpu->lapic_id,
+                "Scheduler: registered CPU (index=%u hardware ID=%u total=%u)",
+                cpu->index,
+                percpu::hardware_id(*cpu),
                 static_cast<unsigned int>(__atomic_load_n(&g_cpu_total, __ATOMIC_SEQ_CST)));
 }
 
@@ -536,7 +537,10 @@ void remove(process::Task* proc) {
         process::Task* next = pop_next_runnable(true);
         if (next == nullptr) {
             process::set_current(nullptr);
-            fs::block_cache::service_idle_flush();
+            // Background cache flushing is global housekeeping. Having every
+            // idle CPU scan the cache under its lock starves foreground sync
+            // as CPU count grows; let the BSP service it once per idle pass.
+            if (current_cpu_index() == 0) fs::block_cache::service_idle_flush();
             platform::cpu::relax();
             platform::cpu::wait_for_interrupt();
             continue;
@@ -683,7 +687,10 @@ void reschedule_impl(syscall::SyscallFrame& frame, bool run_kernel_tasks,
         cpu::write_fs_base(0);
 
         do {
-            fs::block_cache::service_idle_flush();
+            // Background cache flushing is global housekeeping. Having every
+            // idle CPU scan the cache under its lock starves foreground sync
+            // as CPU count grows; let the BSP service it once per idle pass.
+            if (current_cpu_index() == 0) fs::block_cache::service_idle_flush();
             platform::cpu::wait_for_interrupt_disabled();
             next = pop_next_runnable(run_kernel_tasks, run_realtime_kernel_tasks);
         } while (next == nullptr);

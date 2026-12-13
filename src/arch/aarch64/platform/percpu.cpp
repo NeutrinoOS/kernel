@@ -113,18 +113,18 @@ void record_tick(bool user_mode, bool has_task) {
         return;
     }
     if (!has_task) {
-        ++cpu->idle_ticks;
+        __atomic_fetch_add(&cpu->idle_ticks, uint64_t{1}, __ATOMIC_RELAXED);
     } else if (user_mode) {
-        ++cpu->user_ticks;
+        __atomic_fetch_add(&cpu->user_ticks, uint64_t{1}, __ATOMIC_RELAXED);
     } else {
-        ++cpu->kernel_ticks;
+        __atomic_fetch_add(&cpu->kernel_ticks, uint64_t{1}, __ATOMIC_RELAXED);
     }
 }
 
 void record_irq() {
     Cpu* cpu = current_cpu();
     if (cpu != nullptr) {
-        ++cpu->irq_ticks;
+        __atomic_fetch_add(&cpu->irq_ticks, uint64_t{1}, __ATOMIC_RELAXED);
     }
 }
 
@@ -137,10 +137,10 @@ size_t usage_snapshot(descriptor_defs::CpuUsage* out, size_t max_entries) {
         const Cpu& cpu = g_cpus[i];
         out[i].cpu_index = static_cast<uint32_t>(i);
         out[i].reserved = 0;
-        out[i].user_ticks = cpu.user_ticks;
-        out[i].kernel_ticks = cpu.kernel_ticks;
-        out[i].idle_ticks = cpu.idle_ticks;
-        out[i].irq_ticks = cpu.irq_ticks;
+        out[i].user_ticks = __atomic_load_n(&cpu.user_ticks, __ATOMIC_RELAXED);
+        out[i].kernel_ticks = __atomic_load_n(&cpu.kernel_ticks, __ATOMIC_RELAXED);
+        out[i].idle_ticks = __atomic_load_n(&cpu.idle_ticks, __ATOMIC_RELAXED);
+        out[i].irq_ticks = __atomic_load_n(&cpu.irq_ticks, __ATOMIC_RELAXED);
     }
     return count;
 }

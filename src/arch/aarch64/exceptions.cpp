@@ -31,8 +31,11 @@ void handle_irq(InterruptFrame& frame) {
         platform::timer::acknowledge_tick();
         percpu::record_tick(user_mode, has_task);
         if (has_task) process::record_tick(user_mode);
-        timekeeping::tick();
+        const auto* cpu = percpu::current_cpu();
+        if (cpu != nullptr && cpu->index == 0) timekeeping::tick();
         scheduler::tick(frame);
+    } else if (interrupt_id == aarch64::gic::kSchedulerWakeInterrupt) {
+        scheduler::reschedule_from_interrupt(frame);
     } else if (interrupt_id <= UINT8_MAX) {
         (void)interrupts::dispatch(static_cast<uint8_t>(interrupt_id));
     }

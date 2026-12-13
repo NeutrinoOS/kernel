@@ -59,6 +59,7 @@ ARCH_LAYER_CPP := \
 	src/arch/aarch64/platform/wall_clock.cpp \
 	src/arch/aarch64/platform/userspace.cpp
 ARCH_LAYER_ASM := \
+	src/arch/aarch64/smp_entry.S \
 	src/arch/aarch64/entry.S \
 	src/arch/aarch64/fpu.S \
 	src/arch/aarch64/tosh_sat_font.S \

@@ -10,8 +10,9 @@ uint64_t g_tick_interval = 0;
 namespace platform::timer {
 
 void acknowledge_tick() {
-    if (g_tick_interval == 0) return;
-    const uint64_t deadline = counter() + g_tick_interval;
+    const uint64_t interval = __atomic_load_n(&g_tick_interval, __ATOMIC_RELAXED);
+    if (interval == 0) return;
+    const uint64_t deadline = counter() + interval;
     asm volatile("msr cntv_cval_el0, %0\nisb" : : "r"(deadline) : "memory");
 }
 
@@ -20,7 +21,7 @@ bool start_periodic(uint32_t frequency_hz) {
     if (frequency_hz == 0 || frequency < frequency_hz) return false;
     if (!aarch64::gic::enable_private_interrupt(
             aarch64::gic::kVirtualTimerInterrupt, 0x80)) return false;
-    g_tick_interval = frequency / frequency_hz;
+    __atomic_store_n(&g_tick_interval, frequency / frequency_hz, __ATOMIC_RELAXED);
     acknowledge_tick();
     constexpr uint64_t enable = 1;
     asm volatile("msr cntv_ctl_el0, %0\nisb" : : "r"(enable) : "memory");

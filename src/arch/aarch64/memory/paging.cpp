@@ -56,7 +56,7 @@ constexpr uint64_t kPl011Physical = 0x09000000;
 constexpr uint64_t kGicDistributorPhysical = 0x08000000;
 constexpr uint64_t kGicDistributorLength = 0x10000;
 constexpr uint64_t kGicRedistributorPhysical = 0x080a0000;
-constexpr uint64_t kGicRedistributorLength = 0x20000;
+constexpr uint64_t kGicRedistributorLength = 16 * 0x20000;
 
 struct alignas(kPageSize) TranslationTable {
     uint64_t entries[kTableEntries];
@@ -374,10 +374,8 @@ void synchronize_instruction_page(uint64_t physical) {
          address += line_size) {
         asm volatile("dc cvau, %0" : : "r"(address) : "memory");
     }
-    // Invalidate the local instruction cache after the data has reached the
-    // point of unification. This is deliberately broad but correct for the
-    // current single-core port.
-    asm volatile("dsb ish\nic iallu\ndsb ish\nisb" ::: "memory");
+    // Publish executable code to every CPU in the inner-shareable domain.
+    asm volatile("dsb ish\nic ialluis\ndsb ish\nisb" ::: "memory");
 }
 
 uint64_t ttbr_value(uint64_t physical, uint16_t asid) {
@@ -683,6 +681,8 @@ void paging_init() {
     aarch64::serial_platform::set_mmio_offset(g_hhdm_offset);
     g_asid_in_use[0] = true;
 }
+
+extern "C" void aarch64_install_ap_tables() { install_tables(); }
 
 bool paging_finish_smp_bootstrap() { return true; }
 

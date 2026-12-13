@@ -10,7 +10,7 @@ ARCH_LINKER_SCRIPT := src/arch/x86_64/linker.ld
 ARCH_QEMU := qemu-system-x86_64
 ARCH_QEMU_BIOS := /usr/share/edk2/x64/OVMF.4m.fd
 ARCH_QEMU_BASE_ARGS = -m 4G -serial stdio \
-	-smp 2 -bios $(QEMU_BIOS) \
+	-bios $(QEMU_BIOS) \
 	$(QEMU_STORAGE_ARGS) \
 	-enable-kvm -display sdl \
 	-machine pc -cpu max \

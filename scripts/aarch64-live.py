@@ -83,6 +83,7 @@ def limine_configuration(disk_root=False, resolution=None):
 
 
 def build(check, disk_root=False, preserve_root=False, requested_packages=None, resolution=None):
+    cpu_count()  # Validate before building or replacing any images.
     boot_config = limine_configuration(disk_root, resolution)
     jobs = str(min(os.cpu_count() or 1, 8))
     names = resolve_packages(requested_packages) if not preserve_root else None
@@ -143,6 +144,13 @@ def build(check, disk_root=False, preserve_root=False, requested_packages=None, 
     return iso, rootfs if disk_root else None
 
 
+def cpu_count():
+    value = os.environ.get("CPUS", "4")
+    if not value.isdecimal() or not 1 <= int(value) <= 16:
+        raise SystemExit("CPUS must be an integer from 1 to 16")
+    return int(value)
+
+
 def qemu_args(iso, disk=None):
     firmware = os.environ.get("AARCH64_UEFI", "/usr/share/edk2/aarch64/QEMU_EFI.fd")
     if not Path(firmware).is_file():
@@ -151,7 +159,7 @@ def qemu_args(iso, disk=None):
     # Keep SVE disabled until its register state is supported by context switches.
     arguments = [os.environ.get("QEMU_AARCH64", "qemu-system-aarch64"),
             "-machine", "virt,gic-version=3", "-cpu",
-            os.environ.get("AARCH64_CPU", "neoverse-n2,sve=off"), "-m", "1G", "-smp", "1",
+            os.environ.get("AARCH64_CPU", "neoverse-n2,sve=off"), "-m", "1G", "-smp", str(cpu_count()),
             "-bios", firmware, "-device", "ramfb", "-device", "qemu-xhci", "-device", "usb-kbd",
             "-netdev", "user,id=net0", "-device",
             "e1000e,netdev=net0,mac=" + os.environ.get("QEMU_NET_MAC", "52:54:00:12:34:56"),
@@ -173,6 +181,9 @@ def check_image(iso, disk=None):
             while process.poll() is None and time.monotonic() < deadline:
                 text = log.read_text(errors="replace")
                 if "ARM64 userspace: all checks passed" in text:
+                    expected = cpu_count()
+                    if f"SMP: {expected}/{expected} CPUs online" not in text:
+                        raise SystemExit("ARM64 SMP topology check failed; see " + str(log))
                     print(text[text.index("ARM64 userspace: entered EL0"):], flush=True)
                     if disk is not None:
                         # QEMU must release the image before host-side verification.

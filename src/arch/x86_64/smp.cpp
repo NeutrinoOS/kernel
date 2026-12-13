@@ -45,7 +45,7 @@ extern "C" [[noreturn]] void smp_ap_run(struct LIMINE_MP(info)* info,
     lapic::init(paging_hhdm_offset());
     __atomic_fetch_add(&g_online_cpus, 1, __ATOMIC_SEQ_CST);
     log_message(LogLevel::Info,
-                "SMP: AP online (processor_id=%u lapic_id=%u)",
+                "SMP: secondary CPU online (processor ID=%u hardware ID=%u)",
                 info->processor_id,
                 info->lapic_id);
 
@@ -89,7 +89,7 @@ void init() {
     auto* response = smp_request.response;
     if (response == nullptr || response->cpu_count == 0) {
         log_message(LogLevel::Warn,
-                    "SMP: Limine SMP/MP request not satisfied, continuing "
+                    "SMP: Limine CPU topology unavailable, continuing "
                     "single-core");
         if (!paging_finish_smp_bootstrap()) {
             log_message(LogLevel::Warn,
@@ -121,14 +121,14 @@ void init() {
             percpu::register_cpu(cpu->lapic_id, cpu->processor_id);
         if (ap_cpu == nullptr) {
             log_message(LogLevel::Warn,
-                        "SMP: ignoring AP with LAPIC ID %u (limit %zu)",
+                        "SMP: ignoring secondary CPU with hardware ID %u (limit %zu)",
                         cpu->lapic_id,
                         static_cast<size_t>(percpu::kMaxCpus));
             continue;
         }
         scheduler::register_cpu(ap_cpu);
         log_message(LogLevel::Debug,
-                    "SMP: releasing AP processor_id=%u lapic_id=%u",
+                    "SMP: starting secondary CPU (processor ID=%u hardware ID=%u)",
                     cpu->processor_id, cpu->lapic_id);
         cpu->extra_argument = reinterpret_cast<uint64_t>(ap_cpu);
         cpu->goto_address = smp_ap_entry;
@@ -144,13 +144,13 @@ void init() {
     scheduler::register_cpu(bsp_cpu);
 
     log_message(LogLevel::Info,
-                "SMP: BSP LAPIC=%u, CPUs detected: %u, booting %u AP(s)",
+                "SMP: boot CPU hardware ID=%u, CPUs detected: %u, starting %u secondary CPU(s)",
                 response->bsp_lapic_id,
                 static_cast<unsigned int>(response->cpu_count),
                 static_cast<unsigned int>(ap_slots));
 
     if (ap_slots == 0) {
-        log_message(LogLevel::Info, "SMP: no APs to boot");
+        log_message(LogLevel::Info, "SMP: no secondary CPUs to start");
     } else {
         const size_t expected_online = ap_slots + 1;
         while (__atomic_load_n(&g_online_cpus, __ATOMIC_ACQUIRE) <
