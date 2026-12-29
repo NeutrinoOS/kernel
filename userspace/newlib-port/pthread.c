@@ -134,8 +134,8 @@ static void release_detached_context(struct thread_context* context) {
                                      &expected,
                                      2,
                                      0,
-                                     __ATOMIC_ACQ_REL,
-                                     __ATOMIC_ACQUIRE))
+                                     __ATOMIC_SEQ_CST,
+                                     __ATOMIC_SEQ_CST))
         return;
     (void)remove_context(context->tid);
     free(context);
@@ -150,7 +150,7 @@ static void thread_trampoline(void* opaque) {
     _REENT_INIT_PTR(&context->reent);
     context->result = context->start(context->argument);
     run_key_destructors(context);
-    __atomic_store_n(&context->completed, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&context->completed, 1, __ATOMIC_SEQ_CST);
     release_detached_context(context);
     (void)neutrino_raw_syscall1(NEUTRINO_THREAD_EXIT, 0);
     __builtin_unreachable();
@@ -270,8 +270,8 @@ int pthread_detach(pthread_t thread) {
     if (neutrino_raw_syscall1(NEUTRINO_THREAD_DETACH, thread) < 0) {
         return ESRCH;
     }
-    __atomic_store_n(&context->detached, 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&context->completed, __ATOMIC_ACQUIRE) != 0)
+    __atomic_store_n(&context->detached, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&context->completed, __ATOMIC_SEQ_CST) != 0)
         release_detached_context(context);
     return 0;
 }
@@ -284,7 +284,7 @@ void pthread_exit(void* result) {
     if (context != NULL) {
         context->result = result;
         run_key_destructors(context);
-        __atomic_store_n(&context->completed, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&context->completed, 1, __ATOMIC_SEQ_CST);
         release_detached_context(context);
     }
     (void)neutrino_raw_syscall1(NEUTRINO_THREAD_EXIT, 0);

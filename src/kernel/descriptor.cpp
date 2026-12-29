@@ -791,7 +791,8 @@ void waiter_worker(process::Task& worker) {
     // Ready when this callback returns.
     worker.waiting_on = nullptr;
     process::store_state(worker, process::State::Blocked);
-    if (__atomic_load_n(&g_waiters_pending, __ATOMIC_ACQUIRE) != 0) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_waiters_pending, __ATOMIC_SEQ_CST) != 0) {
         (void)process::wake(worker);
     }
 }
@@ -799,7 +800,8 @@ void waiter_worker(process::Task& worker) {
 void wake_waiters() {
     __atomic_store_n(&g_waiters_pending,
                      static_cast<uint32_t>(1),
-                     __ATOMIC_RELEASE);
+                     __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     process::Task* worker =
         __atomic_load_n(&g_waiter_worker, __ATOMIC_ACQUIRE);
     if (worker != nullptr) {
